@@ -8,3 +8,4 @@ ortools
 requests
 flask-cors
 matplotlib
+joblib

@@ -1,0 +1,9 @@
+{
+    "mae": 2.4505199463439413,
+    "rmse": 7.194016501480277,
+    "r2": 0.8925475822527487,
+    "baseline_mae": 4.6169361702127665,
+    "training_samples": 11400,
+    "testing_samples": 2820,
+    "forecast_hours": 3
+}
