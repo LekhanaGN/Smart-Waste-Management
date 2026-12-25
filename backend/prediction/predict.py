@@ -19,10 +19,20 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 BASE_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BASE_DIR / ".env")
 
-supabase = create_client(
-    os.getenv("SUPABASE_URL"),
-    os.getenv("SUPABASE_KEY")
-)
+supabase = None
+
+
+def get_client():
+    """Return a lazily initialized Supabase client."""
+    global supabase
+    if supabase is None:
+        url = os.getenv("SUPABASE_URL")
+        key = os.getenv("SUPABASE_KEY")
+        if not url or not key:
+            raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY in backend/.env")
+        supabase = create_client(url, key)
+    return supabase
+
 
 FORECAST_STEPS = 2  # 2 readings = 3 hours
 MODEL_PATH = Path(__file__).resolve().parent / "fill_level_model.pkl"
@@ -35,13 +45,14 @@ METRICS_PATH = Path(__file__).resolve().parent / "model_metrics.json"
 
 def fetch_readings():
 
+    client = get_client()
     records = []
     page_size = 1000
     start = 0
 
     while True:
         response = (
-            supabase.table("sensor_readings")
+            client.table("sensor_readings")
             .select("id, bin_id, fill_level, recorded_at")
             .order("id")
             .range(start, start + page_size - 1)

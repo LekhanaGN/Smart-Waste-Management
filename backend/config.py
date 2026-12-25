@@ -1,0 +1,85 @@
+"""Centralized configuration and logging setup for the Smart Waste Management backend."""
+
+import logging
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Resolve paths relative to this file so env loading works from any CWD.
+BACKEND_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BACKEND_DIR.parent
+ENV_FILE = BACKEND_DIR / ".env"
+
+# Load backend/.env without overriding variables already set in the process environment.
+load_dotenv(dotenv_path=ENV_FILE, override=False)
+
+# Data & artifact paths
+PREDICTION_DIR = BACKEND_DIR / "prediction"
+MODEL_PATH = PREDICTION_DIR / "fill_level_model.pkl"
+METRICS_PATH = PREDICTION_DIR / "model_metrics.json"
+PREDICTIONS_CSV_PATH = PREDICTION_DIR / "collection_predictions.csv"
+
+OPTIMIZATION_DIR = BACKEND_DIR / "optimization"
+OPTIMIZED_ROUTES_CSV_PATH = OPTIMIZATION_DIR / "optimized_routes.csv"
+
+# Collection & prediction constants
+COLLECTION_THRESHOLD = 80.0
+WARNING_FILL_THRESHOLD = 60.0
+MIN_HISTORY_POINTS = 5
+DEFAULT_READINGS_LIMIT = 100
+MAX_READINGS_LIMIT = 1000
+
+
+class Config:
+    """Flask application configuration loaded from environment variables."""
+
+    # Runtime settings
+    FLASK_HOST = os.getenv("FLASK_HOST", "0.0.0.0")
+    FLASK_PORT = int(os.getenv("FLASK_PORT", "5000"))
+    FLASK_DEBUG = os.getenv("FLASK_DEBUG", "false").lower() in ("1", "true", "yes")
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+    # CORS settings (comma-separated origins, default allows local dev frontends)
+    CORS_ORIGINS = [
+        origin.strip()
+        for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+        if origin.strip()
+    ]
+
+    # Supabase credentials (never log or return these values)
+    SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+    SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+
+    # Optional API key protecting POST /api/sensor/readings.
+    # If set, clients must provide header: X-API-Key: <SENSOR_API_KEY>.
+    SENSOR_API_KEY = os.getenv("SENSOR_API_KEY", "")
+    REQUIRE_SENSOR_API_KEY = os.getenv("REQUIRE_SENSOR_API_KEY", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+    # Disable Flask key sorting so structured JSON responses stay readable
+    JSON_SORT_KEYS = False
+
+
+def configure_logging(level_name: str | None = None) -> logging.Logger:
+    """Configure root logging once with a clean, consistent format."""
+    level_str = (level_name or Config.LOG_LEVEL).upper()
+    level = getattr(logging, level_str, logging.INFO)
+
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        )
+    else:
+        root_logger.setLevel(level)
+
+    # Keep verbose third-party HTTP logs quiet so application logs stay clear.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    return logging.getLogger("smart_waste_backend")

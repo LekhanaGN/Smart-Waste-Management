@@ -16,10 +16,20 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 
 load_dotenv(BASE_DIR / ".env")
 
-supabase = create_client(
-    os.getenv("SUPABASE_URL"),
-    os.getenv("SUPABASE_KEY")
-)
+supabase = None
+
+
+def get_client():
+    """Return a lazily initialized Supabase client."""
+    global supabase
+    if supabase is None:
+        url = os.getenv("SUPABASE_URL")
+        key = os.getenv("SUPABASE_KEY")
+        if not url or not key:
+            raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY in backend/.env")
+        supabase = create_client(url, key)
+    return supabase
+
 
 THRESHOLD = 80
 HISTORY_POINTS = 5  # Five readings span six hours
@@ -31,6 +41,7 @@ HISTORY_POINTS = 5  # Five readings span six hours
 
 def fetch_readings():
 
+    client = get_client()
     records = []
     page_size = 1000
     start = 0
@@ -38,7 +49,7 @@ def fetch_readings():
     while True:
 
         response = (
-            supabase.table("sensor_readings")
+            client.table("sensor_readings")
             .select("id, bin_id, fill_level, recorded_at")
             .order("id")
             .range(start, start + page_size - 1)

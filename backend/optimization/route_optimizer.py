@@ -133,7 +133,7 @@ def create_distance_matrix(locations):
 # PREPARE BINS & VEHICLES
 # -----------------------------------------
 
-def prepare_bins(supabase):
+def prepare_bins(supabase, predictions_df=None):
     """Fetch bins from Supabase, merge predictions, and select bins to collect."""
     bins = fetch_table(
         supabase,
@@ -151,15 +151,20 @@ def prepare_bins(supabase):
             f"Supabase 'bins' table is missing required columns: {sorted(missing_bin_cols)}"
         )
 
-    if not PREDICTION_FILE.exists():
-        raise FileNotFoundError(
-            f"Prediction file not found at '{PREDICTION_FILE}'. "
-            "Run backend/prediction/time_to_collection.py first."
-        )
+    if predictions_df is not None:
+        predictions = predictions_df.copy()
+    else:
+        if not PREDICTION_FILE.exists():
+            raise FileNotFoundError(
+                f"Prediction file not found at '{PREDICTION_FILE}'. "
+                "Run backend/prediction/time_to_collection.py first."
+            )
+        predictions = pd.read_csv(PREDICTION_FILE)
 
-    predictions = pd.read_csv(PREDICTION_FILE)
     if predictions.empty:
-        raise ValueError(f"Prediction file '{PREDICTION_FILE}' is empty.")
+        raise ValueError(
+            "No prediction records available for route optimization."
+        )
 
     required_pred_cols = {"bin_id", "current_fill", "estimated_hours_to_80"}
     missing_pred_cols = required_pred_cols - set(predictions.columns)
@@ -370,32 +375,135 @@ def validate_routes(selected_bins, vehicles, route_records, unassigned_records):
 # OPTIMIZE VEHICLE ROUTES
 # -----------------------------------------
 
-def optimize_routes():
-    """Run multi-vehicle capacitated route optimization using Google OR-Tools."""
-    print("\nFETCHING BINS AND VEHICLES FROM SUPABASE...")
+OUTPUT_COLUMNS = [
+    "vehicle_id",
+    "vehicle_name",
+    "stop_number",
+    "bin_id",
+    "fill_level",
+    "bin_capacity_litres",
+    "waste_litres",
+    "priority",
+    "prediction_status",
+    "estimated_hours_to_80",
+    "latitude",
+    "longitude",
+    "distance_from_prev_km",
+    "cumulative_route_distance_km",
+    "vehicle_total_load_litres",
+    "vehicle_capacity_litres",
+    "vehicle_utilization_pct",
+]
 
-    supabase = get_supabase_client()
-    bins, total_bins_in_db, pre_rejected = prepare_bins(supabase)
-    vehicles = prepare_vehicles(supabase)
 
-    print(f"Total bins in database: {total_bins_in_db}")
-    print(f"Bins needing collection: {len(bins)}")
-    print(f"Available vehicles: {len(vehicles)}")
+def solve_routes(
+    bins,
+    vehicles,
+    total_bins_in_db=None,
+    pre_rejected=None,
+    save_csv=True,
+    output_file=OUTPUT_FILE,
+):
+    """Solve the capacitated multi-vehicle routing problem and validate results.
 
-    if pre_rejected:
-        print(f"Bins skipped before optimization (invalid data): {len(pre_rejected)}")
+    Returns a structured dictionary suitable for both CLI display and REST API
+    JSON responses.
+    """
+    pre_rejected = list(pre_rejected or [])
+    total_bins_count = int(total_bins_in_db if total_bins_in_db is not None else len(bins))
 
     if bins.empty:
-        print("No valid bins currently require collection.")
-        if pre_rejected:
-            print("\nUNASSIGNED BINS (INVALID DATA):")
-            for item in pre_rejected:
-                print(f"  - {item['bin_id']}: {item['reason']}")
-        return
+        return {
+            "status": "no_bins_to_collect",
+            "message": "No valid bins currently require collection.",
+            "depot": None,
+            "vehicles": [],
+            "route_records": [],
+            "unassigned_bins": pre_rejected,
+            "summary": {
+                "total_bins_in_db": total_bins_count,
+                "selected_bins": 0,
+                "assigned_bins": 0,
+                "unassigned_bins": len(pre_rejected),
+                "available_vehicles": int(len(vehicles)),
+                "vehicles_used": 0,
+                "total_demand_litres": 0.0,
+                "total_collected_litres": 0.0,
+                "total_fleet_capacity_litres": (
+                    round(float(vehicles["capacity_litres"].sum()), 2)
+                    if not vehicles.empty
+                    else 0.0
+                ),
+                "fleet_utilization_pct": 0.0,
+                "total_distance_km": 0.0,
+                "priority_counts": {"CRITICAL": 0, "WARNING": 0, "NORMAL": 0},
+            },
+            "validation": {
+                "is_valid": True,
+                "errors": [],
+                "checks": [
+                    {"name": "No bins requiring collection", "passed": True, "detail": "OK"}
+                ],
+            },
+            "output_file": None,
+        }
 
     if vehicles.empty:
-        print("No available vehicles found in Supabase.")
-        return
+        bins = bins.copy()
+        if "waste_litres_exact" not in bins.columns:
+            bins["waste_litres_exact"] = (
+                bins["current_fill"].astype(float) / 100.0
+            ) * bins["capacity_litres"].astype(float)
+        if "priority" not in bins.columns:
+            bins["priority"] = bins["current_fill"].astype(float).apply(get_fill_priority)
+
+        unassigned_all = [
+            {
+                "bin_id": row["id"],
+                "fill_level": round(float(row["current_fill"]), 2),
+                "waste_litres": round(float(row["waste_litres_exact"]), 2),
+                "priority": row["priority"],
+                "reason": "No available collection vehicles.",
+            }
+            for _, row in bins.iterrows()
+        ] + pre_rejected
+        return {
+            "status": "no_available_vehicles",
+            "message": "No available collection vehicles found.",
+            "depot": None,
+            "vehicles": [],
+            "route_records": [],
+            "unassigned_bins": unassigned_all,
+            "summary": {
+                "total_bins_in_db": total_bins_count,
+                "selected_bins": int(len(bins)),
+                "assigned_bins": 0,
+                "unassigned_bins": int(len(unassigned_all)),
+                "available_vehicles": 0,
+                "vehicles_used": 0,
+                "total_demand_litres": round(float(bins["waste_litres_exact"].sum()), 2),
+                "total_collected_litres": 0.0,
+                "total_fleet_capacity_litres": 0.0,
+                "fleet_utilization_pct": 0.0,
+                "total_distance_km": 0.0,
+                "priority_counts": {"CRITICAL": 0, "WARNING": 0, "NORMAL": 0},
+            },
+            "validation": {
+                "is_valid": True,
+                "errors": [],
+                "checks": [
+                    {
+                        "name": "All selected bins accounted for",
+                        "passed": True,
+                        "detail": f"0 assigned, {len(unassigned_all)} unassigned (no vehicles)",
+                    }
+                ],
+            },
+            "output_file": None,
+        }
+
+    bins = bins.reset_index(drop=True).copy()
+    vehicles = vehicles.reset_index(drop=True).copy()
 
     # Sanity check for duplicate IDs in source data
     if bins["id"].duplicated().any():
@@ -404,6 +512,26 @@ def optimize_routes():
         )
     if vehicles["id"].duplicated().any():
         raise ValueError("Duplicate vehicle IDs detected in Supabase 'vehicles' table.")
+
+    # Ensure computed columns exist if caller passed prepared DataFrames directly
+    if "waste_litres_exact" not in bins.columns:
+        bins["waste_litres_exact"] = (
+            bins["current_fill"].astype(float) / 100.0
+        ) * bins["capacity_litres"].astype(float)
+    if "waste_ml" not in bins.columns:
+        bins["waste_ml"] = bins["waste_litres_exact"].apply(
+            lambda v: int(math.ceil(v * LITRE_TO_ML))
+        )
+    if "priority" not in bins.columns:
+        bins["priority"] = bins["current_fill"].astype(float).apply(get_fill_priority)
+    if "prediction_status" not in bins.columns:
+        bins["prediction_status"] = "UNKNOWN"
+    if "estimated_hours_to_80" not in bins.columns:
+        bins["estimated_hours_to_80"] = None
+    if "capacity_ml" not in vehicles.columns:
+        vehicles["capacity_ml"] = vehicles["capacity_litres"].astype(float).apply(
+            lambda c: int(math.floor(c * LITRE_TO_ML))
+        )
 
     # Depot: approximate centroid of selected collection bins
     depot_lat = float(bins["latitude"].mean())
@@ -421,10 +549,6 @@ def optimize_routes():
     total_demand_litres = float(bins["waste_litres_exact"].sum())
     total_fleet_cap_litres = float(vehicles["capacity_litres"].sum())
 
-    print(f"Total estimated waste demand: {total_demand_litres:.2f} L")
-    print(f"Total available fleet capacity: {total_fleet_cap_litres:.2f} L")
-    print(f"Depot centroid: ({depot_lat:.6f}, {depot_lon:.6f})")
-
     # -------------------------------------
     # OR-TOOLS ROUTING MODEL
     # -------------------------------------
@@ -435,7 +559,6 @@ def optimize_routes():
     manager = pywrapcp.RoutingIndexManager(num_locations, num_vehicles, 0)
     routing = pywrapcp.RoutingModel(manager)
 
-    # Distance callback & objective (minimize total Haversine distance)
     def distance_callback(from_index, to_index):
         from_node = manager.IndexToNode(from_index)
         to_node = manager.IndexToNode(to_index)
@@ -444,7 +567,6 @@ def optimize_routes():
     distance_callback_index = routing.RegisterTransitCallback(distance_callback)
     routing.SetArcCostEvaluatorOfAllVehicles(distance_callback_index)
 
-    # Distance dimension for route-length tracking and gentle distance balancing
     max_distance_bound = max(
         MAX_VEHICLE_DISTANCE_METRES,
         sum(max(row) for row in distance_matrix) * 2,
@@ -459,7 +581,6 @@ def optimize_routes():
     distance_dimension = routing.GetDimensionOrDie("Distance")
     distance_dimension.SetGlobalSpanCostCoefficient(DISTANCE_BALANCE_WEIGHT)
 
-    # Strict vehicle capacity constraint (millilitres, rounded up per bin)
     def demand_callback(from_index):
         node = manager.IndexToNode(from_index)
         return demands_ml[node]
@@ -473,10 +594,6 @@ def optimize_routes():
         "Capacity",
     )
 
-    # Utilization dimension (0..1000 == 0.0%..100.0%) per vehicle so workload
-    # balancing accounts for heterogeneous vehicle capacities. Using a finite
-    # soft span cost allows a vehicle to stay unused when using it would be
-    # infeasible or disproportionately costly.
     utilization_callbacks = []
     for cap_ml in vehicle_capacities_ml:
         def make_utilization_callback(vehicle_cap_ml):
@@ -494,21 +611,18 @@ def optimize_routes():
     routing.AddDimensionWithVehicleTransits(
         utilization_callbacks,
         0,
-        UTILIZATION_SCALE + len(bins),  # small rounding headroom for per-node integer rounding
+        UTILIZATION_SCALE + len(bins),
         True,
         "Utilization",
     )
     utilization_dimension = routing.GetDimensionOrDie("Utilization")
     utilization_dimension.SetGlobalSpanCostCoefficient(UTILIZATION_BALANCE_WEIGHT)
 
-    # Allow bins to be dropped only if capacity is insufficient, prioritizing
-    # CRITICAL > WARNING > NORMAL strictly by fill level.
     for node in range(1, num_locations):
         priority = bins.iloc[node - 1]["priority"]
-        penalty = PRIORITY_PENALTIES[priority]
+        penalty = PRIORITY_PENALTIES.get(priority, PRIORITY_PENALTIES["NORMAL"])
         routing.AddDisjunction([manager.NodeToIndex(node)], penalty)
 
-    # Search parameters
     search_parameters = pywrapcp.DefaultRoutingSearchParameters()
     search_parameters.first_solution_strategy = (
         routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
@@ -521,11 +635,10 @@ def optimize_routes():
     solution = routing.SolveWithParameters(search_parameters)
 
     if solution is None:
-        print("ERROR: No feasible route solution found.")
-        return
+        raise RuntimeError("No feasible route solution found by OR-Tools.")
 
     # -------------------------------------
-    # EXTRACT, DISPLAY, AND SAVE ROUTES
+    # EXTRACT ROUTES
     # -------------------------------------
 
     route_records = []
@@ -533,9 +646,6 @@ def optimize_routes():
     total_distance_m = 0
     total_collected_exact = 0.0
     vehicles_used = 0
-
-    print("\nOPTIMIZED COLLECTION ROUTES")
-    print("=" * 70)
 
     for vehicle_index, vehicle in vehicles.iterrows():
         index = routing.Start(vehicle_index)
@@ -561,6 +671,7 @@ def optimize_routes():
             waste_exact = float(bin_info["waste_litres_exact"])
             vehicle_load_exact += waste_exact
 
+            hours_val = bin_info["estimated_hours_to_80"]
             stop_record = {
                 "vehicle_id": vehicle["id"],
                 "vehicle_name": vehicle["vehicle_name"],
@@ -570,11 +681,13 @@ def optimize_routes():
                 "bin_capacity_litres": round(float(bin_info["capacity_litres"]), 2),
                 "waste_litres": round(waste_exact, 2),
                 "priority": bin_info["priority"],
-                "prediction_status": bin_info["prediction_status"],
+                "prediction_status": (
+                    str(bin_info["prediction_status"])
+                    if pd.notna(bin_info["prediction_status"])
+                    else "UNKNOWN"
+                ),
                 "estimated_hours_to_80": (
-                    round(float(bin_info["estimated_hours_to_80"]), 2)
-                    if pd.notna(bin_info["estimated_hours_to_80"])
-                    else None
+                    round(float(hours_val), 2) if pd.notna(hours_val) else None
                 ),
                 "latitude": float(bin_info["latitude"]),
                 "longitude": float(bin_info["longitude"]),
@@ -599,34 +712,13 @@ def optimize_routes():
         vehicle_summaries.append({
             "vehicle_id": vehicle["id"],
             "vehicle_name": vehicle["vehicle_name"],
+            "assigned_bins": [s["bin_id"] for s in route_stops],
             "stops": route_stops,
-            "load_litres": vehicle_load_exact,
-            "capacity_litres": vehicle_cap,
-            "utilization_pct": utilization_pct,
-            "distance_km": vehicle_distance_m / 1000.0,
+            "total_load_litres": round(vehicle_load_exact, 2),
+            "capacity_litres": round(vehicle_cap, 2),
+            "capacity_utilization_pct": round(utilization_pct, 2),
+            "distance_km": round(vehicle_distance_m / 1000.0, 2),
         })
-
-        # Display per-vehicle summary
-        print(f"\n{vehicle['vehicle_name']} ({vehicle['id']}):")
-        if route_stops:
-            bin_ids_str = ", ".join(s["bin_id"] for s in route_stops)
-            print(f"  Assigned bins: {bin_ids_str}")
-            print("  Route details:")
-            for s in route_stops:
-                print(
-                    f"    Stop {s['stop_number']}: {s['bin_id']} | "
-                    f"Priority: {s['priority']:<8} | "
-                    f"Fill: {s['fill_level']:6.2f}% | "
-                    f"Waste: {s['waste_litres']:6.2f} L"
-                )
-        else:
-            print("  Assigned bins: None (vehicle unused)")
-
-        print(
-            f"  Total load: {vehicle_load_exact:.2f} / {vehicle_cap:.2f} L"
-        )
-        print(f"  Capacity utilization: {utilization_pct:.2f}%")
-        print(f"  Distance: {vehicle_distance_m / 1000.0:.2f} km")
 
     # Identify unassigned bins and reasons
     assigned_ids = {rec["bin_id"] for rec in route_records}
@@ -656,47 +748,158 @@ def optimize_routes():
             "reason": reason,
         })
 
-    # Overall summary
-    print("\n" + "=" * 70)
-    print("OVERALL SUMMARY")
-    print("=" * 70)
-    print(f"Vehicles used: {vehicles_used} / {len(vehicles)}")
-    print(f"Assigned bins: {len(assigned_ids)} / {len(bins)}")
-    print(f"Unassigned bins: {len(unassigned_records)}")
-    print(
-        f"Total collected waste volume: {total_collected_exact:.2f} L "
-        f"(of {total_demand_litres:.2f} L selected demand)"
+    # Automatic validation
+    is_valid, errors, checks = validate_routes(
+        bins, vehicles, route_records, unassigned_records
     )
+
+    saved_path = None
+    if save_csv and is_valid:
+        result_df = pd.DataFrame(route_records, columns=OUTPUT_COLUMNS)
+        result_df.to_csv(output_file, index=False)
+        saved_path = str(output_file)
+
+    priority_counts = {"CRITICAL": 0, "WARNING": 0, "NORMAL": 0}
+    for rec in route_records:
+        key = rec["priority"]
+        priority_counts[key] = priority_counts.get(key, 0) + 1
+
     fleet_util_pct = (
         (total_collected_exact / total_fleet_cap_litres) * 100.0
         if total_fleet_cap_litres > 0
         else 0.0
     )
-    print(
-        f"Fleet capacity utilization: {fleet_util_pct:.2f}% "
-        f"({total_collected_exact:.2f} / {total_fleet_cap_litres:.2f} L)"
-    )
-    print(f"Total route distance: {total_distance_m / 1000.0:.2f} km")
 
-    # Priority breakdown of assigned bins
-    if route_records:
-        priority_counts = pd.Series([r["priority"] for r in route_records]).value_counts()
+    return {
+        "status": "completed" if is_valid else "validation_failed",
+        "depot": {"latitude": round(depot_lat, 6), "longitude": round(depot_lon, 6)},
+        "vehicles": vehicle_summaries,
+        "route_records": route_records,
+        "unassigned_bins": sorted(
+            unassigned_records + pre_rejected, key=lambda x: str(x["bin_id"])
+        ),
+        "summary": {
+            "total_bins_in_db": total_bins_count,
+            "selected_bins": int(len(bins)),
+            "assigned_bins": int(len(assigned_ids)),
+            "unassigned_bins": int(len(unassigned_records) + len(pre_rejected)),
+            "available_vehicles": int(len(vehicles)),
+            "vehicles_used": int(vehicles_used),
+            "total_demand_litres": round(total_demand_litres, 2),
+            "total_collected_litres": round(total_collected_exact, 2),
+            "total_fleet_capacity_litres": round(total_fleet_cap_litres, 2),
+            "fleet_utilization_pct": round(fleet_util_pct, 2),
+            "total_distance_km": round(total_distance_m / 1000.0, 2),
+            "priority_counts": priority_counts,
+        },
+        "validation": {
+            "is_valid": is_valid,
+            "errors": errors,
+            "checks": [
+                {"name": name, "passed": passed, "detail": detail}
+                for name, passed, detail in checks
+            ],
+        },
+        "output_file": saved_path,
+    }
+
+
+def optimize_routes():
+    """Run multi-vehicle capacitated route optimization from the CLI."""
+    print("\nFETCHING BINS AND VEHICLES FROM SUPABASE...")
+
+    supabase = get_supabase_client()
+    bins, total_bins_in_db, pre_rejected = prepare_bins(supabase)
+    vehicles = prepare_vehicles(supabase)
+
+    print(f"Total bins in database: {total_bins_in_db}")
+    print(f"Bins needing collection: {len(bins)}")
+    print(f"Available vehicles: {len(vehicles)}")
+
+    if pre_rejected:
+        print(f"Bins skipped before optimization (invalid data): {len(pre_rejected)}")
+
+    result = solve_routes(
+        bins=bins,
+        vehicles=vehicles,
+        total_bins_in_db=total_bins_in_db,
+        pre_rejected=pre_rejected,
+        save_csv=True,
+        output_file=OUTPUT_FILE,
+    )
+
+    if result["status"] == "no_bins_to_collect":
+        print("No valid bins currently require collection.")
+        if pre_rejected:
+            print("\nUNASSIGNED BINS (INVALID DATA):")
+            for item in pre_rejected:
+                print(f"  - {item['bin_id']}: {item['reason']}")
+        return result
+
+    if result["status"] == "no_available_vehicles":
+        print("No available vehicles found in Supabase.")
+        return result
+
+    summary = result["summary"]
+    depot = result["depot"]
+    print(f"Total estimated waste demand: {summary['total_demand_litres']:.2f} L")
+    print(f"Total available fleet capacity: {summary['total_fleet_capacity_litres']:.2f} L")
+    print(f"Depot centroid: ({depot['latitude']:.6f}, {depot['longitude']:.6f})")
+
+    print("\nOPTIMIZED COLLECTION ROUTES")
+    print("=" * 70)
+
+    for v in result["vehicles"]:
+        print(f"\n{v['vehicle_name']} ({v['vehicle_id']}):")
+        if v["stops"]:
+            print(f"  Assigned bins: {', '.join(v['assigned_bins'])}")
+            print("  Route details:")
+            for s in v["stops"]:
+                print(
+                    f"    Stop {s['stop_number']}: {s['bin_id']} | "
+                    f"Priority: {s['priority']:<8} | "
+                    f"Fill: {s['fill_level']:6.2f}% | "
+                    f"Waste: {s['waste_litres']:6.2f} L"
+                )
+        else:
+            print("  Assigned bins: None (vehicle unused)")
+
+        print(f"  Total load: {v['total_load_litres']:.2f} / {v['capacity_litres']:.2f} L")
+        print(f"  Capacity utilization: {v['capacity_utilization_pct']:.2f}%")
+        print(f"  Distance: {v['distance_km']:.2f} km")
+
+    print("\n" + "=" * 70)
+    print("OVERALL SUMMARY")
+    print("=" * 70)
+    print(f"Vehicles used: {summary['vehicles_used']} / {summary['available_vehicles']}")
+    print(f"Assigned bins: {summary['assigned_bins']} / {summary['selected_bins']}")
+    print(f"Unassigned bins: {summary['unassigned_bins']}")
+    print(
+        f"Total collected waste volume: {summary['total_collected_litres']:.2f} L "
+        f"(of {summary['total_demand_litres']:.2f} L selected demand)"
+    )
+    print(
+        f"Fleet capacity utilization: {summary['fleet_utilization_pct']:.2f}% "
+        f"({summary['total_collected_litres']:.2f} / {summary['total_fleet_capacity_litres']:.2f} L)"
+    )
+    print(f"Total route distance: {summary['total_distance_km']:.2f} km")
+
+    pc = summary["priority_counts"]
+    if summary["assigned_bins"]:
         print(
             "Assigned by priority: "
-            f"CRITICAL={priority_counts.get('CRITICAL', 0)}, "
-            f"WARNING={priority_counts.get('WARNING', 0)}, "
-            f"NORMAL={priority_counts.get('NORMAL', 0)}"
+            f"CRITICAL={pc.get('CRITICAL', 0)}, "
+            f"WARNING={pc.get('WARNING', 0)}, "
+            f"NORMAL={pc.get('NORMAL', 0)}"
         )
 
-    # Display unassigned bins (if any)
-    all_unassigned = unassigned_records + pre_rejected
-    if all_unassigned:
+    if result["unassigned_bins"]:
         print("\nUNASSIGNED BINS:")
-        for item in sorted(all_unassigned, key=lambda x: str(x["bin_id"])):
+        for item in result["unassigned_bins"]:
             tag = " [CRITICAL ALERT]" if item["priority"] == "CRITICAL" else ""
             waste_str = (
                 f"{item['waste_litres']:.2f} L"
-                if item["waste_litres"] is not None
+                if item.get("waste_litres") is not None
                 else "N/A"
             )
             print(
@@ -706,55 +909,26 @@ def optimize_routes():
     else:
         print("\nUnassigned bins: None (all selected bins were assigned)")
 
-    # -------------------------------------
-    # AUTOMATIC VALIDATION
-    # -------------------------------------
-
     print("\nVALIDATION CHECKS")
     print("=" * 70)
-    is_valid, errors, checks = validate_routes(
-        bins, vehicles, route_records, unassigned_records
-    )
+    validation = result["validation"]
+    for check in validation["checks"]:
+        status_str = "PASS" if check["passed"] else "FAIL"
+        print(f"  [{status_str}] {check['name']}: {check['detail']}")
 
-    for label, passed, detail in checks:
-        status_str = "PASS" if passed else "FAIL"
-        print(f"  [{status_str}] {label}: {detail}")
-
-    if not is_valid:
+    if not validation["is_valid"]:
         print("\nVALIDATION FAILED:")
-        for err in errors:
+        for err in validation["errors"]:
             print(f"  ERROR: {err}")
         raise RuntimeError(
             "Route validation failed; refusing to overwrite optimized_routes.csv."
         )
 
     print("\nAll validation checks PASSED.")
-
-    # Save routes to CSV
-    output_columns = [
-        "vehicle_id",
-        "vehicle_name",
-        "stop_number",
-        "bin_id",
-        "fill_level",
-        "bin_capacity_litres",
-        "waste_litres",
-        "priority",
-        "prediction_status",
-        "estimated_hours_to_80",
-        "latitude",
-        "longitude",
-        "distance_from_prev_km",
-        "cumulative_route_distance_km",
-        "vehicle_total_load_litres",
-        "vehicle_capacity_litres",
-        "vehicle_utilization_pct",
-    ]
-    result = pd.DataFrame(route_records, columns=output_columns)
-    result.to_csv(OUTPUT_FILE, index=False)
-
-    print(f"\nRoutes saved to: {OUTPUT_FILE}")
+    print(f"\nRoutes saved to: {result['output_file']}")
     print("\nROUTE OPTIMIZATION COMPLETED!")
+
+    return result
 
 
 if __name__ == "__main__":

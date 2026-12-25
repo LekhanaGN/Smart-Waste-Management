@@ -107,3 +107,51 @@ plt.tight_layout()
 plt.show()
 
 print("\nEDA COMPLETED SUCCESSFULLY")
+
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(8, 5))
+plt.hist(df["fill_level"], bins=20, edgecolor="black")
+
+plt.title("Distribution of Bin Fill Levels")
+plt.xlabel("Fill Level (%)")
+plt.ylabel("Number of Readings")
+plt.grid(axis="y", alpha=0.3)
+
+plt.savefig("fill_level_distribution.png")
+plt.show()
+
+average_fill = df.groupby("bin_id")["fill_level"].mean()
+
+plt.figure(figsize=(12, 6))
+average_fill.plot(kind="bar")
+
+plt.title("Average Fill Level by Bin")
+plt.xlabel("Bin ID")
+plt.ylabel("Average Fill Level (%)")
+plt.xticks(rotation=45)
+plt.tight_layout()
+
+plt.savefig("average_fill_by_bin.png")
+plt.show()
+
+df["recorded_at"] = pd.to_datetime(df["recorded_at"])
+
+bin_data = df[df["bin_id"] == "BIN_01"].sort_values("recorded_at")
+
+plt.figure(figsize=(12, 5))
+plt.plot(
+    bin_data["recorded_at"],
+    bin_data["fill_level"]
+)
+
+plt.title("Fill Level Trend - BIN_01")
+plt.xlabel("Date")
+plt.ylabel("Fill Level (%)")
+plt.xticks(rotation=45)
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+
+plt.savefig("bin_01_fill_trend.png")
+plt.show()
+
