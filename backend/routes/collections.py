@@ -8,6 +8,7 @@ from flask import Blueprint, current_app, jsonify, request
 from backend.services.bin_service import NotFoundError, ValidationError
 from backend.services.collection_service import (
     ConflictError,
+    get_collection_history,
     get_collections,
     mark_bin_collected,
     start_vehicle_collection,
@@ -112,9 +113,49 @@ def start_collection():
         return jsonify({"success": False, "error": "Internal server error."}), 500
 
 
+@collections_bp.get("/api/collections/history")
+def list_collection_history():
+    """Return completed bin collection history from collection_workflows."""
+    route_key = request.args.get("route_key")
+    vehicle_id = request.args.get("vehicle_id")
+    bin_id = request.args.get("bin_id")
+    limit_raw = request.args.get("limit", "100")
+
+    try:
+        limit = int(limit_raw)
+    except (TypeError, ValueError):
+        return jsonify({
+            "success": False,
+            "error": "Query parameter 'limit' must be an integer.",
+        }), 400
+
+    try:
+        result = get_collection_history(
+            route_key=route_key,
+            vehicle_id=vehicle_id,
+            bin_id=bin_id,
+            limit=limit,
+        )
+        return jsonify({
+            "success": True,
+            "data": result,
+        }), 200
+    except ValidationError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    except DatabaseConfigError:
+        return jsonify({"success": False, "error": "Database is not configured."}), 503
+    except WorkflowPersistenceError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 503
+    except DatabaseError:
+        return jsonify({"success": False, "error": "Failed to retrieve collection history."}), 502
+    except Exception:
+        logger.exception("Unexpected error in GET /api/collections/history")
+        return jsonify({"success": False, "error": "Internal server error."}), 500
+
+
 @collections_bp.post("/api/collections/collect")
 def collect_bin():
-    """Mark an assigned bin as collected and complete the vehicle if finished."""
+    """Mark an assigned bin as collected, reset its fill level to 0%, and complete the vehicle if finished."""
     auth_error = _check_collection_api_key()
     if auth_error is not None:
         return auth_error

@@ -14,6 +14,7 @@ vi.mock('../services/api', () => ({
   extractApiError: (err, fallback = 'Error') => err?.response?.data?.error || err?.message || fallback,
   getRoutes: vi.fn(),
   getBins: vi.fn(),
+  getCollectionHistory: vi.fn(),
   getCollectionStatus: vi.fn(),
   optimizeRoutes: vi.fn(),
   startVehicleCollection: vi.fn(),
@@ -72,6 +73,13 @@ beforeEach(() => {
   vi.clearAllMocks()
   api.getRoutes.mockResolvedValue({ data: routeFixture })
   api.getBins.mockResolvedValue({ data: [{ id: 'BIN_01', latitude: 12.97, longitude: 77.59 }] })
+  api.getCollectionHistory.mockResolvedValue({
+    data: {
+      count: 0,
+      total_collected_waste_litres: 0,
+      records: [],
+    },
+  })
   api.getCollectionStatus.mockResolvedValue({ data: { route: routeFixture } })
   api.optimizeRoutes.mockResolvedValue({
     data: { ...routeFixture, status: 'completed', unassigned_bins: [] },
@@ -153,7 +161,9 @@ test('starts VEH_01 and marks the first bin collected', async () => {
   fireEvent.click(markButtons[0])
 
   await waitFor(() => expect(api.collectBin).toHaveBeenCalledWith('route-test', 'VEH_01', 'BIN_01'))
-  expect(await screen.findByText('BIN_01 marked collected.')).toBeTruthy()
+  expect(await screen.findByText('BIN_01 marked collected (fill reset to 0%).')).toBeTruthy()
+  expect(api.getBins).toHaveBeenCalledTimes(2)
+  expect(api.getCollectionHistory).toHaveBeenCalledTimes(2)
 })
 
 test('handles 409 duplicate collection conflict and refreshes live workflow', async () => {

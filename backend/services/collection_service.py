@@ -768,6 +768,10 @@ def mark_bin_collected(
         )
 
     now_iso = _utc_now_iso()
+    prev_stop_status = target_row.get("collection_status", "PENDING")
+    prev_collected_at = target_row.get("collected_at")
+    prev_updated_at = target_row.get("updated_at")
+    collected_waste_litres = round(float(target_row.get("waste_litres") or 0.0), 2)
 
     try:
         (
@@ -784,6 +788,43 @@ def mark_bin_collected(
         )
     except Exception as exc:
         raise _handle_workflow_db_error("mark bin collected", exc) from exc
+
+    # Insert a new 0% fill reading to record the emptied bin without deleting history.
+    # If this fails, roll back collection_workflows to avoid inconsistent state.
+    reset_reading_row = {
+        "bin_id": bin_id,
+        "fill_level": 0.0,
+        "recorded_at": now_iso,
+    }
+    try:
+        reading_resp = sb.table("sensor_readings").insert(reset_reading_row).execute()
+        created_reading = (reading_resp.data or [reset_reading_row])[0]
+    except Exception as exc:
+        logger.error(
+            "Failed to record 0%% fill reset reading for bin=%s (%s); rolling back workflow status.",
+            bin_id,
+            type(exc).__name__,
+        )
+        try:
+            (
+                sb.table("collection_workflows")
+                .update({
+                    "collection_status": prev_stop_status,
+                    "collected_at": prev_collected_at,
+                    "updated_at": prev_updated_at or now_iso,
+                })
+                .eq("route_key", route_key)
+                .eq("vehicle_id", vehicle_id)
+                .eq("bin_id", bin_id)
+                .execute()
+            )
+        except Exception:
+            logger.warning(
+                "Rollback warning: could not restore collection_workflows for bin=%s route_key=%s",
+                bin_id,
+                route_key,
+            )
+        raise _handle_workflow_db_error("reset bin fill level after collection", exc) from exc
 
     # Sync route_stops.collected = True if a matching collection_routes row exists
     route_meta = _fetch_route_metadata_map(sb, route_key)
@@ -873,8 +914,90 @@ def mark_bin_collected(
         "bin_id": bin_id,
         "collection_status": "COLLECTED",
         "vehicle_status": new_vehicle_status,
+        "collected_waste_litres": collected_waste_litres,
+        "fill_level_reset": 0.0,
+        "reset_reading": {
+            "id": created_reading.get("id"),
+            "bin_id": created_reading.get("bin_id", bin_id),
+            "fill_level": float(created_reading.get("fill_level", 0.0)),
+            "recorded_at": created_reading.get("recorded_at", now_iso),
+        },
         "collected_at": now_iso,
         "route": snapshot,
+    }
+
+
+def get_collection_history(
+    route_key: str | None = None,
+    vehicle_id: str | None = None,
+    bin_id: str | None = None,
+    limit: int = 100,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Return completed collection records from collection_workflows (newest first)."""
+    if limit < 1 or limit > 500:
+        raise ValidationError("'limit' must be between 1 and 500.")
+
+    sb = _get_client(client)
+    cleaned_route_key = (
+        _validate_identifier(route_key, "route_key")
+        if route_key is not None and route_key != ""
+        else None
+    )
+    cleaned_vehicle_id = (
+        _validate_identifier(vehicle_id, "vehicle_id", max_len=64)
+        if vehicle_id is not None and vehicle_id != ""
+        else None
+    )
+    cleaned_bin_id = (
+        _validate_identifier(bin_id, "bin_id", max_len=64)
+        if bin_id is not None and bin_id != ""
+        else None
+    )
+
+    try:
+        query = (
+            sb.table("collection_workflows")
+            .select(
+                "id, route_key, vehicle_id, bin_id, stop_number, priority, "
+                "waste_litres, vehicle_status, collection_status, collected_at, updated_at"
+            )
+            .eq("collection_status", "COLLECTED")
+            .order("collected_at", desc=True)
+        )
+        if cleaned_route_key:
+            query = query.eq("route_key", cleaned_route_key)
+        if cleaned_vehicle_id:
+            query = query.eq("vehicle_id", cleaned_vehicle_id)
+        if cleaned_bin_id:
+            query = query.eq("bin_id", cleaned_bin_id)
+        response = query.limit(limit).execute()
+        rows = list(response.data or [])
+    except Exception as exc:
+        raise _handle_workflow_db_error("fetch collection history", exc) from exc
+
+    records = [
+        {
+            "id": r.get("id"),
+            "route_key": r.get("route_key"),
+            "vehicle_id": r.get("vehicle_id"),
+            "bin_id": r.get("bin_id"),
+            "stop_number": r.get("stop_number"),
+            "priority": str(r.get("priority", "NORMAL")).upper(),
+            "waste_litres": round(float(r.get("waste_litres") or 0.0), 2),
+            "vehicle_status": str(r.get("vehicle_status", "PENDING")).upper(),
+            "collection_status": str(r.get("collection_status", "COLLECTED")).upper(),
+            "collected_at": r.get("collected_at"),
+            "updated_at": r.get("updated_at"),
+        }
+        for r in rows
+    ]
+
+    total_collected_waste = round(sum(r["waste_litres"] for r in records), 2)
+    return {
+        "count": len(records),
+        "total_collected_waste_litres": total_collected_waste,
+        "records": records,
     }
 
 

@@ -168,7 +168,10 @@ def test_start_collection_collect_bins_and_vehicle_completion(client, fake_supab
     )
     assert dup_start.status_code == 409
 
-    # Collect BIN_01 (first stop)
+    # Collect BIN_01 (first stop) -> records new 0.0% sensor reading & preserves old readings
+    readings_before = len(fake_supabase.tables["sensor_readings"])
+    stats_before = client.get("/api/statistics").get_json()["data"]
+
     c1 = client.post(
         "/api/collections/collect",
         json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
@@ -177,7 +180,40 @@ def test_start_collection_collect_bins_and_vehicle_completion(client, fake_supab
     c1_data = c1.get_json()["data"]
     assert c1_data["collection_status"] == "COLLECTED"
     assert c1_data["vehicle_status"] == "IN_PROGRESS"
+    assert c1_data["fill_level_reset"] == 0.0
+    assert c1_data["reset_reading"]["fill_level"] == 0.0
     assert c1_data["collected_at"] is not None
+
+    # Historical readings must NEVER be deleted — exactly 1 new 0% reading inserted
+    assert len(fake_supabase.tables["sensor_readings"]) == readings_before + 1
+    newest_bin1 = sorted(
+        [r for r in fake_supabase.tables["sensor_readings"] if r["bin_id"] == "BIN_01"],
+        key=lambda r: r["recorded_at"],
+    )[-1]
+    assert newest_bin1["fill_level"] == 0.0
+
+    # Bins API immediately reports 0% fill and NORMAL priority while keeping total bin count unchanged
+    bins_after = client.get("/api/bins").get_json()["data"]
+    assert len(bins_after) == 4
+    bin1_after = next(b for b in bins_after if b["id"] == "BIN_01")
+    assert bin1_after["current_fill"] == 0.0
+    assert bin1_after["priority"] == "NORMAL"
+
+    # Stats: total physical bins unchanged, requiring_collection decreased, collected_bins increased
+    stats_after = client.get("/api/statistics").get_json()["data"]
+    assert stats_after["bins"]["total"] == stats_before["bins"]["total"]
+    assert stats_after["bins"]["requiring_collection"] == stats_before["bins"]["requiring_collection"] - 1
+    assert stats_after["collection_workflows"]["collected_bins"] == 1
+
+    # Collection history API reports the completed record
+    hist_resp = client.get("/api/collections/history?route_key=route-phase7-test")
+    assert hist_resp.status_code == 200
+    hist_data = hist_resp.get_json()["data"]
+    assert hist_data["count"] == 1
+    assert hist_data["records"][0]["bin_id"] == "BIN_01"
+    assert hist_data["records"][0]["vehicle_id"] == "VEH_01"
+    assert hist_data["records"][0]["collection_status"] == "COLLECTED"
+    assert hist_data["records"][0]["waste_litres"] == 85.0
 
     # route_stops synced
     rs1 = next(r for r in fake_supabase.tables["route_stops"] if r["bin_id"] == "BIN_01")
@@ -280,7 +316,9 @@ def test_collection_statistics_integration(client, fake_supabase):
     assert cw["completion_percentage"] == 33.33
     assert cw["vehicles"]["in_progress"] == 1
     assert cw["vehicles"]["pending"] == 1
-    assert data["bins"]["requiring_collection"] == 2
+    # After BIN_01 is emptied to 0%, only BIN_02 (70%) still requires collection
+    assert data["bins"]["total"] == 4
+    assert data["bins"]["requiring_collection"] == 1
 
 
 def test_supabase_failure_returns_503_for_collections(failing_supabase, monkeypatch):
@@ -373,3 +411,39 @@ def test_optimize_persists_to_all_three_workflow_tables(client, fake_supabase, t
     get_data = get_resp.get_json()["data"]
     assert get_data["source"] == "supabase"
     assert get_data["route_key"] == data["route_key"]
+
+
+def test_collect_rolls_back_workflow_if_sensor_reading_insert_fails(client, fake_supabase):
+    _seed_workflow(fake_supabase)
+    client.post(
+        "/api/collections/start",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01"},
+    )
+
+    original_table = fake_supabase.table
+
+    def failing_sensor_table(table_name):
+        q = original_table(table_name)
+        if table_name == "sensor_readings":
+            def fail_insert(payload):
+                raise RuntimeError("sensor insert failed")
+            q.insert = fail_insert
+        return q
+
+    fake_supabase.table = failing_sensor_table
+
+    resp = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
+    )
+    assert resp.status_code == 503
+    assert "sensor insert failed" not in resp.get_json()["error"]
+
+    # Workflow row must be rolled back to its previous status (IN_PROGRESS)
+    fake_supabase.table = original_table
+    wf_row = next(
+        r for r in fake_supabase.tables["collection_workflows"]
+        if r["route_key"] == "route-phase7-test" and r["bin_id"] == "BIN_01"
+    )
+    assert wf_row["collection_status"] == "IN_PROGRESS"
+    assert wf_row["collected_at"] is None

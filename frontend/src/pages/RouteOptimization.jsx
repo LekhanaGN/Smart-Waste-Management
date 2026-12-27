@@ -4,6 +4,7 @@ import {
   collectBin,
   extractApiError,
   getBins,
+  getCollectionHistory,
   getCollectionStatus,
   getRoutes,
   optimizeRoutes as optimize,
@@ -22,15 +23,21 @@ export default function RouteOptimization() {
   const [notice, setNotice] = useState('')
   const [result, setResult] = useState(null)
   const [bins, setBins] = useState([])
+  const [history, setHistory] = useState([])
   const [workflowBusy, setWorkflowBusy] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const [routesPayload, binsPayload] = await Promise.all([getRoutes(), getBins()])
+      const [routesPayload, binsPayload, historyPayload] = await Promise.all([
+        getRoutes(),
+        getBins(),
+        getCollectionHistory({ limit: 50 }).catch(() => ({ data: { records: [] } })),
+      ])
       setResult(routesPayload.data || null)
       setBins(binsPayload.data || [])
+      setHistory(historyPayload?.data?.records || [])
     } catch (err) {
       setError(extractApiError(err))
     } finally {
@@ -44,14 +51,16 @@ export default function RouteOptimization() {
 
   const syncLiveWorkflow = useCallback(async (routeKey) => {
     try {
-      const [collectionPayload, binsPayload] = await Promise.all([
+      const [collectionPayload, binsPayload, historyPayload] = await Promise.all([
         getCollectionStatus(routeKey || undefined),
         getBins(),
+        getCollectionHistory({ limit: 50 }).catch(() => ({ data: { records: [] } })),
       ])
       if (collectionPayload?.data?.route) {
         setResult(collectionPayload.data.route)
       }
       setBins(binsPayload.data || [])
+      setHistory(historyPayload?.data?.records || [])
     } catch {
       // Keep existing view if background sync fails
     }
@@ -133,13 +142,20 @@ export default function RouteOptimization() {
     try {
       const payload = await collectBin(routeKey, vehicleId, binId)
       if (payload.data?.route) setResult(payload.data.route)
+      // Refresh live bins (so GIS map reflects reset 0% fill) and collection history
+      const [binsPayload, historyPayload] = await Promise.all([
+        getBins(),
+        getCollectionHistory({ limit: 50 }).catch(() => ({ data: { records: [] } })),
+      ])
+      setBins(binsPayload.data || [])
+      setHistory(historyPayload?.data?.records || [])
       window.dispatchEvent(new CustomEvent('collection-status-updated'))
 
       const vehicleCompleted = payload.data?.vehicle_status === 'COLLECTED'
       setNotice(
         vehicleCompleted
-          ? `${binId} marked collected. All stops completed for ${vehicleId}!`
-          : `${binId} marked collected.`,
+          ? `${binId} marked collected (fill reset to 0%). Route completed for ${vehicleId}!`
+          : `${binId} marked collected (fill reset to 0%).`,
       )
     } catch (err) {
       setError(extractApiError(err))
@@ -298,7 +314,10 @@ export default function RouteOptimization() {
                     <h2>{v.vehicle_name || v.vehicle_id}</h2>
                     <p>{v.vehicle_id}</p>
                   </div>
-                  <StatusBadge status={vehicleStatus} />
+                  <StatusBadge
+                    status={vehicleStatus}
+                    label={vehicleStatus === 'COLLECTED' ? 'COMPLETED' : undefined}
+                  />
                 </div>
 
                 {vehicleStatus !== 'COLLECTED' && vehicleStatus !== 'UNUSED' && (
@@ -385,6 +404,45 @@ export default function RouteOptimization() {
           No vehicle routes are available. Use Optimize Routes to request a fresh result.
         </div>
       )}
+
+      <article className="chart-card table-card">
+        <div className="card-heading" style={{ padding: '16px 18px 8px' }}>
+          <div>
+            <h2>Collection history</h2>
+            <p>Completed bin collections persisted in Supabase</p>
+          </div>
+          <span className="synthetic-badge">{history.length} RECORDS</span>
+        </div>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Bin ID</th>
+                <th>Vehicle ID</th>
+                <th>Route Key</th>
+                <th>Waste Collected</th>
+                <th>Collected At</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((rec) => (
+                <tr key={rec.id || `${rec.route_key}-${rec.vehicle_id}-${rec.bin_id}`}>
+                  <td><strong>{rec.bin_id}</strong></td>
+                  <td>{rec.vehicle_id}</td>
+                  <td><small className="stop-meta">{rec.route_key}</small></td>
+                  <td>{rec.waste_litres} L</td>
+                  <td>{rec.collected_at ? new Date(rec.collected_at).toLocaleString() : '--'}</td>
+                  <td><StatusBadge status={rec.collection_status} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!history.length && (
+            <div className="empty-state">No bins have been collected yet.</div>
+          )}
+        </div>
+      </article>
     </div>
   )
 }

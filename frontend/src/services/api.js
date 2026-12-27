@@ -107,3 +107,10 @@ export async function collectBin(routeKey, vehicleId, binId) {
   })
   return data
 }
+
+export async function getCollectionHistory(params = {}) {
+  const { data } = await api.get('/collections/history', {
+    params: Object.keys(params).length ? params : undefined,
+  })
+  return data
+}
