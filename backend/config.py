@@ -60,6 +60,13 @@ class Config:
         "yes",
     )
 
+    # Optional API key protecting collection mutation endpoints
+    # (POST /api/collections/start, POST /api/collections/collect).
+    COLLECTION_API_KEY = os.getenv("COLLECTION_API_KEY", "")
+    REQUIRE_COLLECTION_API_KEY = os.getenv(
+        "REQUIRE_COLLECTION_API_KEY", "false"
+    ).lower() in ("1", "true", "yes")
+
     # Disable Flask key sorting so structured JSON responses stay readable
     JSON_SORT_KEYS = False
 

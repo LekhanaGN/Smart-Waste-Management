@@ -15,7 +15,11 @@ from backend.optimization.route_optimizer import (
 )
 from backend.prediction.time_to_collection import calculate_predictions
 from backend.services.bin_service import fetch_all_readings_df
-from backend.supabase_client import get_supabase_client
+from backend.services.collection_service import (
+    get_latest_persisted_route_snapshot,
+    persist_optimized_routes,
+)
+from backend.supabase_client import WorkflowPersistenceError, get_supabase_client
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +32,26 @@ def _clean_record_value(val: Any) -> Any:
     return val
 
 
-def get_latest_routes(csv_path: Path | None = None) -> dict[str, Any]:
-    """Read the latest saved optimized routes from optimized_routes.csv."""
+def get_latest_routes(
+    csv_path: Path | None = None,
+    client: Any | None = None,
+    prefer_db: bool = True,
+) -> dict[str, Any]:
+    """Return the latest optimized routes from Supabase workflows (fallback: CSV)."""
+    if prefer_db:
+        try:
+            persisted = get_latest_persisted_route_snapshot(client=client)
+            if persisted is not None:
+                persisted["source"] = "supabase"
+                return persisted
+        except WorkflowPersistenceError as exc:
+            logger.warning("Falling back to CSV in get_latest_routes: %s", exc)
+        except Exception as exc:
+            logger.warning(
+                "Could not load persisted routes from Supabase (%s); falling back to CSV.",
+                type(exc).__name__,
+            )
+
     target = Path(csv_path or OPTIMIZED_ROUTES_CSV_PATH)
     if not target.exists():
         return {
@@ -217,9 +239,38 @@ def run_route_optimization(
         output_file=target_csv,
     )
     result["optimized_at"] = datetime.now(timezone.utc).isoformat()
+
+    if result.get("status") == "completed" and result.get("validation", {}).get("is_valid"):
+        persistence = persist_optimized_routes(result, client=sb)
+        result["persistence"] = persistence
+        route_key = persistence.get("route_key")
+        result["route_key"] = route_key
+
+        # Enrich vehicles/stops with initial workflow status fields for frontend compatibility
+        for vehicle in result.get("vehicles", []):
+            has_stops = bool(vehicle.get("stops"))
+            vehicle["vehicle_status"] = "PENDING" if has_stops else "UNUSED"
+            vehicle["distance_to_last_stop_km"] = vehicle.get("distance_km")
+            for stop in vehicle.get("stops", []):
+                stop["route_key"] = route_key
+                stop["vehicle_status"] = "PENDING"
+                stop["collection_status"] = "PENDING"
+                stop["started_at"] = None
+                stop["collected_at"] = None
+    else:
+        result["route_key"] = None
+        result["persistence"] = {
+            "persisted": False,
+            "route_key": None,
+            "collection_routes_saved": 0,
+            "route_stops_saved": 0,
+            "collection_workflows_saved": 0,
+        }
+
     logger.info(
-        "Route optimization finished: status=%s assigned=%s unassigned=%s vehicles_used=%s",
+        "Route optimization finished: status=%s route_key=%s assigned=%s unassigned=%s vehicles_used=%s",
         result["status"],
+        result.get("route_key"),
         result["summary"]["assigned_bins"],
         result["summary"]["unassigned_bins"],
         result["summary"]["vehicles_used"],

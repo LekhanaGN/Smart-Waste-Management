@@ -26,6 +26,16 @@ class DatabaseError(RuntimeError):
     """Raised when a Supabase query fails."""
 
 
+class WorkflowPersistenceError(DatabaseError):
+    """Raised when collection workflow persistence tables are missing or unavailable."""
+
+
+def is_missing_table_error(exc: Exception) -> bool:
+    """Return True if a Supabase/PostgREST error indicates a missing table (PGRST205)."""
+    text = str(exc)
+    return "PGRST205" in text or "Could not find the table" in text
+
+
 def get_supabase_client(force_refresh: bool = False) -> Client:
     """Return a cached Supabase client created from environment variables.
 

@@ -15,6 +15,7 @@ from werkzeug.exceptions import HTTPException
 
 from backend.config import Config, configure_logging
 from backend.routes.bins import bins_bp
+from backend.routes.collections import collections_bp
 from backend.routes.health import health_bp
 from backend.routes.optimization import optimization_bp
 from backend.routes.predictions import predictions_bp
@@ -44,6 +45,7 @@ def create_app(config_overrides: dict | None = None) -> Flask:
     app.register_blueprint(readings_bp)
     app.register_blueprint(predictions_bp)
     app.register_blueprint(optimization_bp)
+    app.register_blueprint(collections_bp)
     app.register_blueprint(statistics_bp)
 
     @app.get("/")

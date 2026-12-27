@@ -14,7 +14,12 @@ from backend.supabase_client import reset_supabase_client
 class FakeQuery:
     """Minimal in-memory mock of Supabase's query builder."""
 
-    def __init__(self, tables: dict[str, list[dict[str, Any]]], table_name: str, fail_error: Exception | None = None):
+    def __init__(
+        self,
+        tables: dict[str, list[dict[str, Any]]],
+        table_name: str,
+        fail_error: Exception | None = None,
+    ):
         self._tables = tables
         self._table_name = table_name
         self._fail_error = fail_error
@@ -25,6 +30,8 @@ class FakeQuery:
         self._range: tuple[int, int] | None = None
         self._count: str | None = None
         self._insert_payload: dict[str, Any] | list[dict[str, Any]] | None = None
+        self._update_payload: dict[str, Any] | None = None
+        self._is_delete: bool = False
 
     def select(self, columns: str = "*", count: str | None = None):
         self._count = count
@@ -51,6 +58,17 @@ class FakeQuery:
         self._insert_payload = payload
         return self
 
+    def update(self, payload: dict[str, Any]):
+        self._update_payload = payload
+        return self
+
+    def delete(self):
+        self._is_delete = True
+        return self
+
+    def _matches(self, row: dict[str, Any]) -> bool:
+        return all(row.get(col) == val for col, val in self._filters)
+
     def execute(self):
         if self._fail_error is not None:
             raise self._fail_error
@@ -67,17 +85,34 @@ class FakeQuery:
             for item in items:
                 record = dict(item)
                 if "id" not in record:
-                    record["id"] = len(rows) + 1
+                    existing_ids = [
+                        r["id"] for r in rows if isinstance(r.get("id"), int)
+                    ]
+                    record["id"] = (max(existing_ids) + 1) if existing_ids else (len(rows) + 1)
                 rows.append(record)
-                inserted.append(record)
+                inserted.append(dict(record))
             return SimpleNamespace(data=inserted, count=len(inserted))
 
-        filtered = [
-            dict(r)
-            for r in rows
-            if all(r.get(col) == val for col, val in self._filters)
-        ]
+        if self._update_payload is not None:
+            updated = []
+            for row in rows:
+                if self._matches(row):
+                    row.update(self._update_payload)
+                    updated.append(dict(row))
+            return SimpleNamespace(data=updated, count=len(updated))
 
+        if self._is_delete:
+            kept = []
+            deleted = []
+            for row in rows:
+                if self._matches(row):
+                    deleted.append(dict(row))
+                else:
+                    kept.append(row)
+            self._tables[self._table_name] = kept
+            return SimpleNamespace(data=deleted, count=len(deleted))
+
+        filtered = [dict(r) for r in rows if self._matches(r)]
         total_count = len(filtered)
 
         if self._order_col:
@@ -110,7 +145,7 @@ class FakeSupabaseClient:
 
 
 def build_sample_tables() -> dict[str, list[dict[str, Any]]]:
-    """Create realistic in-memory bins, vehicles, and sensor_readings tables."""
+    """Create realistic in-memory bins, vehicles, readings, and workflow tables."""
     bins = [
         {
             "id": "BIN_01",
@@ -218,7 +253,14 @@ def build_sample_tables() -> dict[str, list[dict[str, Any]]]:
         })
         rid += 1
 
-    return {"bins": bins, "vehicles": vehicles, "sensor_readings": readings}
+    return {
+        "bins": bins,
+        "vehicles": vehicles,
+        "sensor_readings": readings,
+        "collection_routes": [],
+        "route_stops": [],
+        "collection_workflows": [],
+    }
 
 
 @pytest.fixture
@@ -237,12 +279,15 @@ def app(fake_supabase, monkeypatch):
     reset_model_cache()
     monkeypatch.setattr("backend.supabase_client.get_supabase_client", lambda force_refresh=False: fake_supabase)
     monkeypatch.setattr("backend.services.bin_service.get_supabase_client", lambda force_refresh=False: fake_supabase)
+    monkeypatch.setattr("backend.services.collection_service.get_supabase_client", lambda force_refresh=False: fake_supabase)
     monkeypatch.setattr("backend.services.optimization_service.get_supabase_client", lambda force_refresh=False: fake_supabase)
 
     flask_app = create_app({
         "TESTING": True,
         "SENSOR_API_KEY": "",
         "REQUIRE_SENSOR_API_KEY": False,
+        "COLLECTION_API_KEY": "",
+        "REQUIRE_COLLECTION_API_KEY": False,
     })
     yield flask_app
     reset_supabase_client()

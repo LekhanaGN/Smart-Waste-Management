@@ -8,7 +8,11 @@ from backend.services.optimization_service import (
     get_latest_routes,
     run_route_optimization,
 )
-from backend.supabase_client import DatabaseConfigError, DatabaseError
+from backend.supabase_client import (
+    DatabaseConfigError,
+    DatabaseError,
+    WorkflowPersistenceError,
+)
 
 logger = logging.getLogger(__name__)
 optimization_bp = Blueprint("optimization", __name__)
@@ -48,6 +52,8 @@ def optimize_routes_endpoint():
         }), 200
     except DatabaseConfigError:
         return jsonify({"success": False, "error": "Database is not configured."}), 503
+    except WorkflowPersistenceError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 503
     except DatabaseError:
         return jsonify({"success": False, "error": "Failed to load data for optimization."}), 502
     except ValueError as exc:
