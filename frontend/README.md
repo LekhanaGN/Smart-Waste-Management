@@ -42,4 +42,4 @@ Set `VITE_API_BASE_URL` in `frontend/.env` if the backend uses another host or p
 - No additional frontend-only endpoint is required. All six pages use existing backend routes.
 - Analytics date filtering is performed in the browser because `/api/readings` does not expose date-range parameters.
 - Supabase credentials must be configured in `backend/.env` for live bin, reading, statistics, and optimization data.
-- The trained Random Forest artifact `backend/prediction/fill_level_model.pkl` is not present in this checkout. Train it with `python backend/prediction/predict.py` before using live prediction values.
+- The Random Forest artifact can be generated with `python backend/prediction/predict.py`.
