@@ -94,7 +94,31 @@ button { cursor: pointer; }
 .stop-list { list-style:none; margin:0; padding:0; max-height:220px; overflow:auto; } .stop-list li { min-height:38px; display:flex; align-items:center; gap:8px; border-top:1px solid #eff2f0; } .stop-list li > span { width:22px; height:22px; display:grid; place-items:center; border-radius:50%; background:#edf7f1; color:#2f955f; font-size:9.5px; font-weight:800; } .stop-list strong { font-size:11.5px; } .stop-list .badge { margin-left:auto; }
 .analytics-toolbar { justify-content:flex-start; } .analytics-toolbar > span { margin-right:auto; color:#5d6962; font-size:12px; font-weight:800; }
 .synthetic-notice { display:flex; align-items:center; gap:12px; min-height:48px; padding:8px 12px; background:#f8faf9; border:1px solid #e8ece9; border-radius:9px; } .synthetic-notice span { height:24px; display:flex; align-items:center; border-radius:5px; background:#eaf0ec; color:#65736b; padding:0 8px; font-size:8.5px; font-weight:900; letter-spacing:.5px; } .synthetic-notice p { margin:0; color:#89958e; font-size:11.5px; } .source-badge { color:#718078; background:#f0f3f1; border-radius:5px; padding:4px 7px; font-size:9.5px; }
+.gis-card { padding:18px; }
+.gis-map-wrap { height:460px; margin-top:10px; overflow:hidden; border:1px solid #e8ece9; border-radius:10px; }
+.gis-map { width:100%; height:100%; background:#edf1ef; }
+.gis-marker-wrapper { background:none; border:none; }
+.gis-marker { display:block; width:18px; height:18px; border:3px solid #fff; border-radius:50% 50% 50% 0; background:var(--marker-color); transform:rotate(-45deg); box-shadow:0 3px 8px rgba(31,47,39,.28); }
+.gis-marker::after { content:""; display:block; width:5px; height:5px; margin:3.5px; border-radius:50%; background:#fff; }
+.gis-vehicle-marker { width:30px; height:30px; display:grid; place-items:center; border:3px solid #fff; border-radius:50%; background:#26342d; color:#fff; font-size:10px; font-weight:900; box-shadow:0 3px 10px rgba(31,47,39,.32); }
+.map-legend { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:10px; color:#748078; font-size:10.5px; }
+.map-legend span { display:flex; align-items:center; gap:5px; }
+.legend-dot { width:8px; height:8px; border-radius:50%; }
+.legend-normal { background:#35a96f; } .legend-warning { background:#e8a52a; } .legend-critical { background:#ef5b5b; }
+.legend-vehicle { width:20px; height:20px; display:grid; place-items:center; border-radius:50%; background:#26342d; color:#fff; font-size:8px; font-style:normal; }
+.gis-depot-marker { width:34px; height:34px; display:grid; place-items:center; border:3px solid #fff; border-radius:7px; background:#26342d; color:#fff; font-size:11px; font-weight:900; box-shadow:0 4px 12px rgba(31,47,39,.38); }
+.legend-depot { width:20px; height:20px; display:grid; place-items:center; border-radius:5px; background:#26342d; color:#fff; font-size:8px; font-style:normal; }
+.map-popup { min-width:170px; display:flex; flex-direction:column; gap:3px; color:#4d5952; }
+.map-popup > strong { color:#26342d; font-size:13px; }
+.map-popup > span { color:#87938d; font-size:10.5px; }
+.map-popup dl { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin:7px 0 0; }
+.map-popup dl div { background:#f4f7f5; border-radius:6px; padding:6px; }
+.map-popup dt { color:#929d96; font-size:9px; }
+.map-popup dd { margin:2px 0 0; color:#39443e; font-size:11px; font-weight:800; }
 
 @media (max-width: 1180px) { .stats-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } .stats-grid-four { grid-template-columns:repeat(2,minmax(0,1fr)); } .route-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width: 900px) { .app-shell, .sidebar-collapsed.app-shell { grid-template-columns:1fr; } .sidebar { position:fixed; left:-260px; width:238px; transition:left .2s ease; box-shadow:12px 0 30px rgba(30,45,36,.12); } .sidebar.mobile-open { left:0; } .sidebar-collapsed .brand { justify-content:flex-start; } .sidebar-collapsed .nav-item span { display:block; } .sidebar-close { display:grid; position:absolute; right:12px; top:12px; width:34px; height:34px; place-items:center; border:none; background:transparent; color:#7d8982; } .collapse-button { display:none; } .mobile-overlay { display:block; position:fixed; inset:0; z-index:20; border:none; background:rgba(28,38,32,.25); } .menu-button { display:grid; width:36px; height:36px; margin-right:12px; place-items:center; border:1px solid #e7ebe8; background:#fff; border-radius:8px; color:#69756e; } .topbar { height:72px; padding:0 18px; } .page-content { padding:18px; } .chart-grid, .chart-grid-main { grid-template-columns:1fr; } .detail-grid-wide { grid-template-columns:repeat(2,1fr); } }
 @media (max-width: 640px) { .topbar-actions .system-health { display:none; } .page-heading h1 { font-size:18px; } .page-heading p { display:none; } .stats-grid, .stats-grid-four { grid-template-columns:repeat(2,minmax(0,1fr)); } .stat-card { min-height:104px; padding:14px; } .stat-value { font-size:20px; } .page-content { padding:12px; } .toolbar { align-items:stretch; flex-wrap:wrap; } .search-box { width:100%; } .toolbar select { flex:1; } .analytics-toolbar { align-items:flex-end; } .analytics-toolbar > span { width:100%; } .route-grid { grid-template-columns:1fr; } .route-toolbar { align-items:flex-start; } .route-toolbar > div { flex-direction:column; align-items:flex-start; } .detail-grid-wide { grid-template-columns:1fr 1fr; } .chart-wrap { height:230px; } }
+.gis-card .card-heading { flex-wrap:wrap; gap:10px; }
+.map-legend { justify-content:flex-start; }
+@media (max-width: 640px) { .gis-map-wrap { height:360px; } .map-legend { width:100%; } }

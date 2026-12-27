@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Navigation, Play, Truck, Weight, MapPin, Gauge } from 'lucide-react'
-import { getRoutes, optimizeRoutes as optimize } from '../services/api'
+import { getBins, getRoutes, optimizeRoutes as optimize } from '../services/api'
 import StatCard from '../components/StatCard'
 import StatusBadge from '../components/StatusBadge'
 import LoadingState from '../components/LoadingState'
 import ErrorState from '../components/ErrorState'
+import GISMap from '../components/GISMap'
 
 export default function RouteOptimization() {
   const [loading, setLoading] = useState(true)
@@ -12,10 +13,15 @@ export default function RouteOptimization() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [result, setResult] = useState(null)
+  const [bins, setBins] = useState([])
 
   async function load() {
     setLoading(true); setError('')
-    try { const payload = await getRoutes(); setResult(payload.data) }
+    try {
+      const [routesPayload, binsPayload] = await Promise.all([getRoutes(), getBins()])
+      setResult(routesPayload.data)
+      setBins(binsPayload.data || [])
+    }
     catch (err) { setError(err.response?.data?.error || err.message) }
     finally { setLoading(false) }
   }
@@ -26,6 +32,8 @@ export default function RouteOptimization() {
     try {
       const payload = await optimize()
       setResult(payload.data)
+      const binsPayload = await getBins()
+      setBins(binsPayload.data || [])
       setNotice(payload.data?.status === 'completed' ? 'Routes optimized successfully.' : `Optimization returned: ${payload.data?.status || 'updated'}`)
     } catch (err) { setError(err.response?.data?.error || err.message) }
     finally { setOptimizing(false) }
@@ -48,6 +56,7 @@ export default function RouteOptimization() {
         <StatCard title="Waste demand" value={`${summary.total_demand_litres ?? summary.total_collected_litres ?? 0} L`} icon={Weight} tone="blue"/>
         <StatCard title="Route distance" value={`${summary.total_distance_km ?? summary.distance_to_last_stop_sum_km ?? 0} km`} icon={Navigation} tone="green"/>
       </div>
+      <GISMap bins={bins} routes={vehicles} />
       {vehicles.length ? <div className="route-grid">{vehicles.map((v) => {
         const util = v.capacity_utilization_pct ?? v.capacity_utilization
         const capacity = v.capacity_litres

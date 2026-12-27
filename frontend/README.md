@@ -43,3 +43,13 @@ Set `VITE_API_BASE_URL` in `frontend/.env` if the backend uses another host or p
 - Analytics date filtering is performed in the browser because `/api/readings` does not expose date-range parameters.
 - Supabase credentials must be configured in `backend/.env` for live bin, reading, statistics, and optimization data.
 - The Random Forest artifact can be generated with `python backend/prediction/predict.py`.
+
+## GIS map
+
+The Route Optimization page uses React Leaflet and OpenStreetMap. It loads bin coordinates and fill statuses from `GET /api/bins`, and route assignments from `GET /api/routes` or `POST /api/routes/optimize`.
+
+All 30 current Supabase bins include latitude and longitude values. No simulated coordinate fallback is currently needed.
+
+### Synthetic vehicle and depot locations
+
+The map uses a fixed Bengaluru depot and fixed vehicle positions stored in `src/utils/simulatedLocations.js`. These locations are intentionally synthetic and do not represent live GPS data or hardware tracking.
