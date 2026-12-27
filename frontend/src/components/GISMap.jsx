@@ -79,6 +79,7 @@ export default function GISMap({ bins = [], routes = [] }) {
           <span><i className="legend-dot legend-critical" />Critical</span>
           <span><i className="legend-vehicle">V</i>Vehicle</span>
           <span><i className="legend-depot">D</i>Simulated depot</span>
+          <span><i className="legend-collected" />Collected</span>
         </div>
       </div>
 
@@ -109,7 +110,13 @@ export default function GISMap({ bins = [], routes = [] }) {
             const lng = Number(bin.longitude)
             if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
             const status = String(bin.priority || 'UNKNOWN').toUpperCase()
-            const color = status === 'CRITICAL' ? '#ef5b5b' : status === 'WARNING' ? '#e8a52a' : status === 'NORMAL' ? '#35a96f' : '#8b9590'
+            const assignedStop = routes
+              .flatMap((route) => (route.stops || []).map((stop) => ({ vehicleId: route.vehicle_id, stop })))
+              .find((item) => item.stop.bin_id === bin.id)
+            const collectionStatus = String(assignedStop?.stop.collection_status || 'PENDING').toUpperCase()
+            const color = collectionStatus === 'COLLECTED'
+              ? '#64748b'
+              : status === 'CRITICAL' ? '#ef5b5b' : status === 'WARNING' ? '#e8a52a' : status === 'NORMAL' ? '#35a96f' : '#8b9590'
             return (
               <Marker key={bin.id} position={[lat, lng]} icon={markerIcon(color)}>
                 <Popup>
@@ -120,6 +127,7 @@ export default function GISMap({ bins = [], routes = [] }) {
                       <div><dt>Fill</dt><dd>{bin.current_fill == null ? '--' : `${bin.current_fill}%`}</dd></div>
                       <div><dt>Status</dt><dd>{status}</dd></div>
                     </dl>
+                    {assignedStop && <span>Collection: {collectionStatus}</span>}
                   </div>
                 </Popup>
                 <Tooltip direction="top" offset={[0, -10]}>{bin.id}</Tooltip>

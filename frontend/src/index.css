@@ -108,6 +108,9 @@ button { cursor: pointer; }
 .legend-vehicle { width:20px; height:20px; display:grid; place-items:center; border-radius:50%; background:#26342d; color:#fff; font-size:8px; font-style:normal; }
 .gis-depot-marker { width:34px; height:34px; display:grid; place-items:center; border:3px solid #fff; border-radius:7px; background:#26342d; color:#fff; font-size:11px; font-weight:900; box-shadow:0 4px 12px rgba(31,47,39,.38); }
 .legend-depot { width:20px; height:20px; display:grid; place-items:center; border-radius:5px; background:#26342d; color:#fff; font-size:8px; font-style:normal; }
+.legend-collected { width:8px; height:8px; border-radius:50%; background:#64748b; }
+.start-collection-button { width:100%; margin-top:10px; justify-content:center; }
+.collect-bin-button { height:26px; margin-left:auto; border:1px solid #dce8e1; border-radius:6px; background:#f7faf8; color:#317b52; padding:0 8px; font-size:9.5px; font-weight:800; }
 .map-popup { min-width:170px; display:flex; flex-direction:column; gap:3px; color:#4d5952; }
 .map-popup > strong { color:#26342d; font-size:13px; }
 .map-popup > span { color:#87938d; font-size:10.5px; }

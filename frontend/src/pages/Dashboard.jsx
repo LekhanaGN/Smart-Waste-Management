@@ -27,7 +27,12 @@ export default function Dashboard() {
       setError(err.response?.data?.error || err.message || 'Backend unavailable')
     } finally { setLoading(false) }
   }
-  useEffect(() => { load() }, [])
+  useEffect(() => {
+    load()
+    const refresh = () => load()
+    window.addEventListener('collection-status-updated', refresh)
+    return () => window.removeEventListener('collection-status-updated', refresh)
+  }, [])
 
   if (loading) return <LoadingState text="Loading operations overview..." />
   if (error) return <ErrorState message={error} onRetry={load} />
@@ -44,6 +49,7 @@ export default function Dashboard() {
     trendMap[day].count += 1
   })
   const trendData = Object.entries(trendMap).map(([day, value]) => ({ day, fill: Math.round(value.total / value.count) })).reverse()
+  const collection = stats?.collection_workflows || {}
 
   return (
     <div className="page-stack">
@@ -54,6 +60,7 @@ export default function Dashboard() {
         <StatCard title="Warning bins" value={p.WARNING || 0} icon={TriangleAlert} tone="amber" detail="60–79.99% fill" />
         <StatCard title="Normal bins" value={p.NORMAL || 0} icon={CircleCheck} tone="green" detail="Below 60% fill" />
         <StatCard title="Available vehicles" value={stats?.vehicles?.available} icon={Truck} tone="blue" detail={`${stats?.vehicles?.total_available_capacity_litres ?? 0} L capacity`} />
+        <StatCard title="Collected bins" value={collection.collected_bins || 0} icon={CircleCheck} tone="green" detail={`${collection.collected_waste_litres || 0} L collected`} />
       </div>
 
       <div className="chart-grid chart-grid-main">

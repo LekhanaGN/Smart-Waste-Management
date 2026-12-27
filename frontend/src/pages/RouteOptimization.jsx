@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Navigation, Play, Truck, Weight, MapPin, Gauge } from 'lucide-react'
-import { getBins, getRoutes, optimizeRoutes as optimize } from '../services/api'
+import { collectBin, getBins, getRoutes, optimizeRoutes as optimize, startVehicleCollection } from '../services/api'
 import StatCard from '../components/StatCard'
 import StatusBadge from '../components/StatusBadge'
 import LoadingState from '../components/LoadingState'
@@ -14,6 +14,7 @@ export default function RouteOptimization() {
   const [notice, setNotice] = useState('')
   const [result, setResult] = useState(null)
   const [bins, setBins] = useState([])
+  const [workflowBusy, setWorkflowBusy] = useState('')
 
   async function load() {
     setLoading(true); setError('')
@@ -37,6 +38,30 @@ export default function RouteOptimization() {
       setNotice(payload.data?.status === 'completed' ? 'Routes optimized successfully.' : `Optimization returned: ${payload.data?.status || 'updated'}`)
     } catch (err) { setError(err.response?.data?.error || err.message) }
     finally { setOptimizing(false) }
+  }
+  async function startCollection(vehicleId) {
+    if (!window.confirm(`Start collection for ${vehicleId}?`)) return
+    setWorkflowBusy(vehicleId); setError(''); setNotice('')
+    try {
+      const payload = await startVehicleCollection(result?.route_key, vehicleId)
+      setResult(payload.data?.route || result)
+      window.dispatchEvent(new CustomEvent('collection-status-updated'))
+      setNotice(`Collection started for ${vehicleId}.`)
+    } catch (err) {
+      setError(err.response?.data?.error || err.message)
+    } finally { setWorkflowBusy('') }
+  }
+  async function markCollected(vehicleId, binId) {
+    if (!window.confirm(`Confirm ${binId} was collected by ${vehicleId}?`)) return
+    setWorkflowBusy(`${vehicleId}-${binId}`); setError(''); setNotice('')
+    try {
+      const payload = await collectBin(result?.route_key, vehicleId, binId)
+      setResult(payload.data?.route || result)
+      window.dispatchEvent(new CustomEvent('collection-status-updated'))
+      setNotice(`${binId} marked collected.`)
+    } catch (err) {
+      setError(err.response?.data?.error || err.message)
+    } finally { setWorkflowBusy('') }
   }
   if (loading) return <LoadingState text="Loading optimized routes..." />
   if (error && !result) return <ErrorState message={error} onRetry={load} />
@@ -63,13 +88,15 @@ export default function RouteOptimization() {
         const load = v.total_load_litres
         return (
           <article className="route-card" key={v.vehicle_id}>
-            <div className="route-card-head"><div className="vehicle-icon"><Truck size={19}/></div><div><h2>{v.vehicle_name || v.vehicle_id}</h2><p>{v.vehicle_id}</p></div><StatusBadge status="AVAILABLE"/></div>
+            <div className="route-card-head"><div className="vehicle-icon"><Truck size={19}/></div><div><h2>{v.vehicle_name || v.vehicle_id}</h2><p>{v.vehicle_id}</p></div><StatusBadge status={v.vehicle_status || 'PENDING'}/></div>
+            {v.vehicle_status !== 'COLLECTED' && <button className="secondary-button start-collection-button" type="button" disabled={workflowBusy === v.vehicle_id || v.vehicle_status === 'IN_PROGRESS'} onClick={() => startCollection(v.vehicle_id)}>{workflowBusy === v.vehicle_id ? 'Starting...' : v.vehicle_status === 'IN_PROGRESS' ? 'Collection in progress' : 'Start collection'}</button>}
             <dl className="route-metrics"><div><dt>Load</dt><dd>{load ?? 0} L</dd></div><div><dt>Capacity</dt><dd>{capacity ?? '--'} L</dd></div><div><dt>Utilization</dt><dd>{util == null ? '--' : `${util}%`}</dd></div><div><dt>Distance</dt><dd>{v.distance_to_last_stop_km ?? summary.total_distance_km ?? '--'} km</dd></div></dl>
             <div className="capacity-bar"><span style={{ width: `${Math.min(util || 0, 100)}%` }}/></div>
             <h3>Stop sequence</h3>
             <ol className="stop-list">{(v.stops || v.assigned_bins || []).map((s, index) => {
               const binId = typeof s === 'string' ? s : s.bin_id
-              return <li key={`${binId}-${index}`}><span>{index + 1}</span><strong>{binId}</strong>{typeof s === 'object' && s.priority && <StatusBadge status={s.priority}/>}</li>
+              const collectionStatus = typeof s === 'object' ? (s.collection_status || 'PENDING') : 'PENDING'
+              return <li key={`${binId}-${index}`}><span>{index + 1}</span><strong>{binId}</strong>{typeof s === 'object' && s.priority && <StatusBadge status={s.priority}/>}<StatusBadge status={collectionStatus}/>{v.vehicle_status === 'IN_PROGRESS' && collectionStatus !== 'COLLECTED' && <button className="collect-bin-button" type="button" disabled={workflowBusy === `${v.vehicle_id}-${binId}`} onClick={() => markCollected(v.vehicle_id, binId)}>{workflowBusy === `${v.vehicle_id}-${binId}` ? 'Saving...' : 'Mark collected'}</button>}</li>
             })}</ol>
           </article>
         )

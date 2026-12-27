@@ -38,3 +38,27 @@ export async function getStatistics() {
   const { data } = await api.get('/api/statistics')
   return data
 }
+
+export async function getCollectionStatus(routeKey) {
+  const { data } = await api.get('/api/collections', {
+    params: routeKey ? { route_key: routeKey } : undefined,
+  })
+  return data
+}
+
+export async function startVehicleCollection(routeKey, vehicleId) {
+  const { data } = await api.post('/api/collections/start', {
+    route_key: routeKey,
+    vehicle_id: vehicleId,
+  })
+  return data
+}
+
+export async function collectBin(routeKey, vehicleId, binId) {
+  const { data } = await api.post('/api/collections/collect', {
+    route_key: routeKey,
+    vehicle_id: vehicleId,
+    bin_id: binId,
+  })
+  return data
+}

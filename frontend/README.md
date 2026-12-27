@@ -53,3 +53,12 @@ All 30 current Supabase bins include latitude and longitude values. No simulated
 ### Synthetic vehicle and depot locations
 
 The map uses a fixed Bengaluru depot and fixed vehicle positions stored in `src/utils/simulatedLocations.js`. These locations are intentionally synthetic and do not represent live GPS data or hardware tracking.
+
+## Collection workflow
+
+Collection status is persisted in Supabase through `collection_workflows`.
+
+- `GET /api/collections`
+- `POST /api/collections/start`
+- `POST /api/collections/collect`
+
