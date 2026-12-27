@@ -3,21 +3,21 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import Dashboard from './Dashboard'
 
 vi.mock('recharts', async () => {
-  const React = await import('react')
   const Stub = ({ children }) => <div>{children}</div>
+  const Empty = () => null
   return {
     ResponsiveContainer: Stub,
-    AreaChart: Stub,
-    Area: Stub,
-    BarChart: Stub,
-    Bar: Stub,
-    PieChart: Stub,
-    Pie: Stub,
-    Cell: Stub,
-    CartesianGrid: Stub,
-    XAxis: Stub,
-    YAxis: Stub,
-    Tooltip: Stub,
+    AreaChart: Empty,
+    Area: Empty,
+    BarChart: Empty,
+    Bar: Empty,
+    PieChart: Empty,
+    Pie: Empty,
+    Cell: Empty,
+    CartesianGrid: Empty,
+    XAxis: Empty,
+    YAxis: Empty,
+    Tooltip: Empty,
   }
 })
 
