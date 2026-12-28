@@ -153,7 +153,7 @@ def fetch_all_readings_df(
 
     df = pd.DataFrame(records)
     if not df.empty and "recorded_at" in df.columns:
-        df["recorded_at"] = pd.to_datetime(df["recorded_at"], utc=True)
+        df["recorded_at"] = pd.to_datetime(df["recorded_at"], format="ISO8601", utc=True)
     return df
 
 
@@ -174,6 +174,7 @@ def fetch_readings(
             sb.table("sensor_readings")
             .select("id, bin_id, fill_level, recorded_at")
             .order("recorded_at", desc=True)
+            .order("id", desc=True)
         )
         if cleaned_bin_id:
             query = query.eq("bin_id", cleaned_bin_id)
@@ -223,6 +224,7 @@ def fetch_latest_readings_map(
             sb.table("sensor_readings")
             .select("id, bin_id, fill_level, recorded_at")
             .order("recorded_at", desc=True)
+            .order("id", desc=True)
             .limit(window_size)
             .execute()
         )
@@ -238,6 +240,7 @@ def fetch_latest_readings_map(
                 .select("id, bin_id, fill_level, recorded_at")
                 .eq("bin_id", bid)
                 .order("recorded_at", desc=True)
+                .order("id", desc=True)
                 .limit(1)
                 .execute()
             )

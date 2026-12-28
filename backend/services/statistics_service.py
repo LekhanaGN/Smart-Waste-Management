@@ -30,6 +30,8 @@ def get_statistics(client: Any | None = None) -> dict[str, Any]:
         logger.warning("Collection workflow stats unavailable: %s", exc)
         collection_stats = {
             "route_key": None,
+            "route_status": "UNAVAILABLE",
+            "route_completed": False,
             "total_assigned_bins": 0,
             "collected_bins": 0,
             "pending_collections": 0,

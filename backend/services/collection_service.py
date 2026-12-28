@@ -23,6 +23,12 @@ VALID_VEHICLE_STATUSES = ("PENDING", "IN_PROGRESS", "COLLECTED")
 VALID_COLLECTION_STATUSES = ("PENDING", "IN_PROGRESS", "COLLECTED")
 VALID_PRIORITIES = ("CRITICAL", "WARNING", "NORMAL")
 
+_VEHICLE_TO_ROUTE_STATUS = {
+    "PENDING": "planned",
+    "IN_PROGRESS": "in_progress",
+    "COLLECTED": "completed",
+}
+
 # Average urban waste-collection travel speed (km/h) and service time per stop (min)
 AVG_TRUCK_SPEED_KMH = 20.0
 STOP_SERVICE_MINUTES = 3.0
@@ -96,6 +102,18 @@ def _derive_vehicle_status(rows: list[dict[str, Any]]) -> str:
     return "PENDING"
 
 
+def _derive_route_status(vehicle_statuses: list[str]) -> str:
+    """Derive overall route lifecycle status from its vehicles' workflow statuses."""
+    if not vehicle_statuses:
+        return "NOT_GENERATED"
+    normalized = {str(s).upper() for s in vehicle_statuses}
+    if normalized == {"COLLECTED"}:
+        return "COMPLETED"
+    if "IN_PROGRESS" in normalized or "COLLECTED" in normalized:
+        return "IN_PROGRESS"
+    return "PENDING"
+
+
 def _compute_progress(rows: list[dict[str, Any]]) -> dict[str, Any]:
     total_bins = len(rows)
     collected_bins = sum(
@@ -124,8 +142,10 @@ def _compute_progress(rows: list[dict[str, Any]]) -> dict[str, Any]:
     vehicles_pending = 0
     vehicles_in_progress = 0
     vehicles_collected = 0
+    vehicle_statuses: list[str] = []
     for v_rows in by_vehicle.values():
         vs = _derive_vehicle_status(v_rows)
+        vehicle_statuses.append(vs)
         if vs == "COLLECTED":
             vehicles_collected += 1
         elif vs == "IN_PROGRESS":
@@ -133,7 +153,11 @@ def _compute_progress(rows: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             vehicles_pending += 1
 
+    route_status = _derive_route_status(vehicle_statuses)
+
     return {
+        "route_status": route_status,
+        "route_completed": route_status == "COMPLETED",
         "total_bins": total_bins,
         "collected_bins": collected_bins,
         "in_progress_bins": in_progress_bins,
@@ -321,11 +345,15 @@ def _build_route_snapshot(
         started_values = [r.get("started_at") for r in v_rows if r.get("started_at")]
         collected_values = [r.get("collected_at") for r in v_rows if r.get("collected_at")]
         v_progress = _compute_progress(v_rows)
+        route_table_status = str(
+            meta_row.get("status") or _VEHICLE_TO_ROUTE_STATUS.get(vehicle_status, "planned")
+        ).lower()
 
         vehicles_out.append({
             "vehicle_id": vehicle_id,
             "vehicle_name": v_info.get("vehicle_name") or meta_data.get("vehicle_name") or vehicle_id,
             "route_id": meta_row.get("id"),
+            "route_status": route_table_status,
             "vehicle_status": vehicle_status,
             "assigned_bins": [s["bin_id"] for s in stops_out],
             "stops": stops_out,
@@ -357,6 +385,8 @@ def _build_route_snapshot(
 
     return {
         "status": "available",
+        "route_status": progress["route_status"],
+        "route_completed": progress["route_completed"],
         "route_key": route_key,
         "generated_at": max(updated_values) if updated_values else (min(created_values) if created_values else None),
         "vehicles": vehicles_out,
@@ -573,6 +603,8 @@ def get_collections(
     if cleaned_route_key is None:
         return {
             "status": "not_generated",
+            "route_status": "NOT_GENERATED",
+            "route_completed": False,
             "message": "No collection workflows exist yet. Run POST /api/routes/optimize first.",
             "route_key": None,
             "vehicles": [],
@@ -584,6 +616,8 @@ def get_collections(
     if not rows:
         return {
             "status": "not_found",
+            "route_status": "NOT_FOUND",
+            "route_completed": False,
             "message": "No collection workflow records found for the requested filter.",
             "route_key": cleaned_route_key,
             "vehicles": [],
@@ -594,6 +628,8 @@ def get_collections(
     snapshot = _build_route_snapshot(sb, cleaned_route_key, rows)
     return {
         "status": "available",
+        "route_status": snapshot["route_status"],
+        "route_completed": snapshot["route_completed"],
         "route_key": cleaned_route_key,
         "vehicles": snapshot["vehicles"],
         "records": rows,
@@ -717,6 +753,9 @@ def start_vehicle_collection(
         "route_key": route_key,
         "vehicle_id": vehicle_id,
         "vehicle_status": "IN_PROGRESS",
+        "route_status": "in_progress",
+        "overall_route_status": snapshot["route_status"],
+        "route_completed": snapshot["route_completed"],
         "started_at": now_iso,
         "route": snapshot,
     }
@@ -914,6 +953,9 @@ def mark_bin_collected(
         "bin_id": bin_id,
         "collection_status": "COLLECTED",
         "vehicle_status": new_vehicle_status,
+        "route_status": "completed" if new_vehicle_status == "COLLECTED" else "in_progress",
+        "overall_route_status": snapshot["route_status"],
+        "route_completed": snapshot["route_completed"],
         "collected_waste_litres": collected_waste_litres,
         "fill_level_reset": 0.0,
         "reset_reading": {
@@ -1008,6 +1050,8 @@ def get_collection_statistics(client: Any | None = None) -> dict[str, Any]:
     if not latest_key:
         return {
             "route_key": None,
+            "route_status": "NOT_GENERATED",
+            "route_completed": False,
             "total_assigned_bins": 0,
             "collected_bins": 0,
             "pending_collections": 0,
@@ -1041,6 +1085,8 @@ def get_collection_statistics(client: Any | None = None) -> dict[str, Any]:
 
     return {
         "route_key": latest_key,
+        "route_status": progress["route_status"],
+        "route_completed": progress["route_completed"],
         "total_assigned_bins": progress["total_bins"],
         "collected_bins": progress["collected_bins"],
         "pending_collections": progress["pending_bins"],

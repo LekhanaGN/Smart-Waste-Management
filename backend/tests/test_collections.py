@@ -447,3 +447,265 @@ def test_collect_rolls_back_workflow_if_sensor_reading_insert_fails(client, fake
     )
     assert wf_row["collection_status"] == "IN_PROGRESS"
     assert wf_row["collected_at"] is None
+
+
+def test_full_multi_vehicle_lifecycle_and_statistics_invariants(client, fake_supabase):
+    """Verify full Phase 8 lifecycle across multiple vehicles, history, readings, and stats."""
+    _seed_workflow(fake_supabase)
+
+    original_readings = [dict(r) for r in fake_supabase.tables["sensor_readings"]]
+    initial_stats = client.get("/api/statistics").get_json()["data"]
+    assert initial_stats["bins"]["total"] == 4
+    assert initial_stats["bins"]["requiring_collection"] == 2  # BIN_01 (85%), BIN_02 (70%)
+    assert initial_stats["collection_workflows"]["collected_bins"] == 0
+    assert initial_stats["collection_workflows"]["route_status"] == "PENDING"
+    assert initial_stats["collection_workflows"]["route_completed"] is False
+
+    # Initial route_status on collection_routes rows must be "planned"
+    assert all(r["status"] == "planned" for r in fake_supabase.tables["collection_routes"])
+
+    # 1. Start VEH_01 -> VEH_01 is in_progress, VEH_02 stays planned, overall route is IN_PROGRESS
+    s1 = client.post(
+        "/api/collections/start",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01"},
+    ).get_json()["data"]
+    assert s1["route_status"] == "in_progress"
+    assert s1["overall_route_status"] == "IN_PROGRESS"
+    assert s1["route_completed"] is False
+    cr_map = {r["vehicle_id"]: r["status"] for r in fake_supabase.tables["collection_routes"]}
+    assert cr_map == {"VEH_01": "in_progress", "VEH_02": "planned"}
+
+    # 2. Collect BIN_01 (85% -> 0%)
+    c1 = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
+    ).get_json()["data"]
+    assert c1["route_status"] == "in_progress"
+    assert c1["overall_route_status"] == "IN_PROGRESS"
+    assert c1["route_completed"] is False
+
+    stats_1 = client.get("/api/statistics").get_json()["data"]
+    assert stats_1["bins"]["total"] == initial_stats["bins"]["total"]
+    assert stats_1["bins"]["requiring_collection"] == 1
+    assert stats_1["collection_workflows"]["collected_bins"] == 1
+    assert stats_1["collection_workflows"]["route_status"] == "IN_PROGRESS"
+    assert stats_1["readings"]["total"] == initial_stats["readings"]["total"] + 1
+    assert stats_1["bins"]["average_fill_level_pct"] < initial_stats["bins"]["average_fill_level_pct"]
+    assert stats_1["bins"]["total_estimated_waste_litres"] < initial_stats["bins"]["total_estimated_waste_litres"]
+
+    # 3. Collect BIN_02 (70% -> 0%) -> VEH_01 completes, overall route STILL IN_PROGRESS (VEH_02 pending)
+    c2 = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_02"},
+    ).get_json()["data"]
+    assert c2["vehicle_status"] == "COLLECTED"
+    assert c2["route_status"] == "completed"
+    assert c2["overall_route_status"] == "IN_PROGRESS"
+    assert c2["route_completed"] is False
+    cr_map = {r["vehicle_id"]: r["status"] for r in fake_supabase.tables["collection_routes"]}
+    assert cr_map == {"VEH_01": "completed", "VEH_02": "planned"}
+
+    stats_2 = client.get("/api/statistics").get_json()["data"]
+    assert stats_2["bins"]["total"] == initial_stats["bins"]["total"]
+    assert stats_2["bins"]["requiring_collection"] == 0
+    assert stats_2["collection_workflows"]["collected_bins"] == 2
+    assert stats_2["collection_workflows"]["vehicles"]["collected"] == 1
+    assert stats_2["collection_workflows"]["vehicles"]["pending"] == 1
+
+    # 4. Start and collect VEH_02 (BIN_03 was 22%, so requiring_collection stays 0) -> route COMPLETED
+    s2 = client.post(
+        "/api/collections/start",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_02"},
+    ).get_json()["data"]
+    assert s2["route_status"] == "in_progress"
+    assert s2["overall_route_status"] == "IN_PROGRESS"
+
+    c3 = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_02", "bin_id": "BIN_03"},
+    ).get_json()["data"]
+    assert c3["vehicle_status"] == "COLLECTED"
+    assert c3["route_status"] == "completed"
+    assert c3["overall_route_status"] == "COMPLETED"
+    assert c3["route_completed"] is True
+
+    cr_map = {r["vehicle_id"]: r["status"] for r in fake_supabase.tables["collection_routes"]}
+    assert cr_map == {"VEH_01": "completed", "VEH_02": "completed"}
+
+    # All route_stops marked collected
+    assert all(rs["collected"] is True for rs in fake_supabase.tables["route_stops"])
+
+    # Every original sensor reading must be preserved verbatim (not deleted or mutated)
+    current_by_id = {r["id"]: r for r in fake_supabase.tables["sensor_readings"]}
+    for orig in original_readings:
+        assert orig["id"] in current_by_id
+        assert current_by_id[orig["id"]] == orig
+
+    # Exactly 3 new 0.0% readings appended (one per collected bin)
+    new_readings = [
+        r for r in fake_supabase.tables["sensor_readings"]
+        if r["id"] not in {o["id"] for o in original_readings}
+    ]
+    assert len(new_readings) == 3
+    assert {r["bin_id"] for r in new_readings} == {"BIN_01", "BIN_02", "BIN_03"}
+    assert all(r["fill_level"] == 0.0 for r in new_readings)
+
+    # GET /api/readings returns the new 0.0 reading first plus all historical readings for BIN_01
+    bin1_readings = client.get("/api/readings?bin_id=BIN_01&limit=20").get_json()["data"]
+    assert len(bin1_readings) == 6
+    assert bin1_readings[0]["fill_level"] == 0.0
+    assert sorted(r["fill_level"] for r in bin1_readings[1:]) == [74.0, 76.5, 79.0, 82.0, 85.0]
+
+    # Final statistics check
+    final_stats = client.get("/api/statistics").get_json()["data"]
+    assert final_stats["bins"]["total"] == 4
+    assert final_stats["bins"]["requiring_collection"] == 0
+    assert final_stats["readings"]["total"] == initial_stats["readings"]["total"] + 3
+    cw = final_stats["collection_workflows"]
+    assert cw["route_status"] == "COMPLETED"
+    assert cw["route_completed"] is True
+    assert cw["collected_bins"] == 3
+    assert cw["pending_collections"] == 0
+    assert cw["in_progress_collections"] == 0
+    assert cw["completion_percentage"] == 100.0
+    assert cw["collected_waste_litres"] == cw["total_waste_litres"]
+    assert cw["vehicles"]["collected"] == 2
+
+    # GET /api/collections reports COMPLETED route_status and per-vehicle route_status="completed"
+    coll = client.get("/api/collections?route_key=route-phase7-test").get_json()["data"]
+    assert coll["route_status"] == "COMPLETED"
+    assert coll["route_completed"] is True
+    assert all(v["route_status"] == "completed" for v in coll["vehicles"])
+
+
+def test_out_of_order_stop_collection_completes_vehicle(client, fake_supabase):
+    """Collecting stop 2 before stop 1 still leaves stop 1 IN_PROGRESS until collected."""
+    _seed_workflow(fake_supabase)
+    client.post(
+        "/api/collections/start",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01"},
+    )
+
+    c_second = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_02"},
+    )
+    assert c_second.status_code == 200
+    d2 = c_second.get_json()["data"]
+    assert d2["vehicle_status"] == "IN_PROGRESS"
+    veh1 = next(v for v in d2["route"]["vehicles"] if v["vehicle_id"] == "VEH_01")
+    stops = {s["bin_id"]: s["collection_status"] for s in veh1["stops"]}
+    assert stops == {"BIN_01": "IN_PROGRESS", "BIN_02": "COLLECTED"}
+
+    c_first = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
+    )
+    assert c_first.status_code == 200
+    assert c_first.get_json()["data"]["vehicle_status"] == "COLLECTED"
+    assert c_first.get_json()["data"]["route_status"] == "completed"
+
+
+def test_same_timestamp_tie_breaking_returns_latest_zero_reading(client, fake_supabase):
+    """When a reset 0% reading shares recorded_at with an older reading, id tie-breaks to 0%."""
+    latest_ts = max(
+        r["recorded_at"] for r in fake_supabase.tables["sensor_readings"] if r["bin_id"] == "BIN_01"
+    )
+    next_id = max(r["id"] for r in fake_supabase.tables["sensor_readings"]) + 1
+    fake_supabase.tables["sensor_readings"].append({
+        "id": next_id,
+        "bin_id": "BIN_01",
+        "fill_level": 0.0,
+        "recorded_at": latest_ts,
+    })
+
+    bins = client.get("/api/bins").get_json()["data"]
+    bin1 = next(b for b in bins if b["id"] == "BIN_01")
+    assert bin1["current_fill"] == 0.0
+    assert bin1["priority"] == "NORMAL"
+
+
+def test_collection_history_filters_and_validation(client, fake_supabase):
+    _seed_workflow(fake_supabase)
+    client.post(
+        "/api/collections/start",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01"},
+    )
+    client.post(
+        "/api/collections/start",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_02"},
+    )
+    client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
+    )
+    client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-phase7-test", "vehicle_id": "VEH_02", "bin_id": "BIN_03"},
+    )
+
+    by_veh = client.get("/api/collections/history?vehicle_id=VEH_02").get_json()["data"]
+    assert by_veh["count"] == 1
+    assert by_veh["records"][0]["bin_id"] == "BIN_03"
+
+    by_bin = client.get("/api/collections/history?bin_id=BIN_01").get_json()["data"]
+    assert by_bin["count"] == 1
+    assert by_bin["records"][0]["vehicle_id"] == "VEH_01"
+
+    limited = client.get("/api/collections/history?limit=1").get_json()["data"]
+    assert limited["count"] == 1
+
+    assert client.get("/api/collections/history?limit=abc").status_code == 400
+    assert client.get("/api/collections/history?limit=0").status_code == 400
+    assert client.get("/api/collections/history?limit=501").status_code == 400
+
+
+def test_collection_endpoints_reject_invalid_payloads(client):
+    assert client.post("/api/collections/start", data="bad", content_type="application/json").status_code == 400
+    assert client.post("/api/collections/start", json={"route_key": "r1"}).status_code == 400
+    assert client.post("/api/collections/start", json={"vehicle_id": "VEH_01"}).status_code == 400
+
+    assert client.post("/api/collections/collect", data="bad", content_type="application/json").status_code == 400
+    assert client.post("/api/collections/collect", json={"route_key": "r1", "vehicle_id": "VEH_01"}).status_code == 400
+    assert client.post("/api/collections/collect", json={"route_key": "", "vehicle_id": "VEH_01", "bin_id": "BIN_01"}).status_code == 400
+
+
+def test_reoptimize_after_collection_excludes_emptied_bins(client, fake_supabase, tmp_path, monkeypatch):
+    """After collecting an assigned bin (reset to 0%), re-optimization excludes it."""
+    csv_path = tmp_path / "optimized_routes.csv"
+    monkeypatch.setattr("backend.services.optimization_service.OPTIMIZED_ROUTES_CSV_PATH", csv_path)
+
+    opt1 = client.post("/api/routes/optimize").get_json()["data"]
+    route_key = opt1["route_key"]
+    assigned_1 = {r["bin_id"] for r in opt1["route_records"]}
+    assert assigned_1 == {"BIN_01", "BIN_02"}
+
+    # Start and collect every vehicle assigned in opt1
+    for veh in opt1["vehicles"]:
+        if not veh.get("stops"):
+            continue
+        vid = veh["vehicle_id"]
+        assert client.post(
+            "/api/collections/start",
+            json={"route_key": route_key, "vehicle_id": vid},
+        ).status_code == 200
+        for stop in veh["stops"]:
+            assert client.post(
+                "/api/collections/collect",
+                json={"route_key": route_key, "vehicle_id": vid, "bin_id": stop["bin_id"]},
+            ).status_code == 200
+
+    # Collection priority endpoint must also handle mixed ISO8601 timestamps after 0% reset
+    prio_resp = client.get("/api/collection-priority")
+    assert prio_resp.status_code == 200
+    prio_map = {b["bin_id"]: b for b in prio_resp.get_json()["data"]["bins"]}
+    assert prio_map["BIN_01"]["current_fill"] == 0.0
+    assert prio_map["BIN_01"]["status"] == "NOT_INCREASING"
+
+    # Re-optimize: emptied bins (0%, non-increasing) should no longer be selected
+    opt2_resp = client.post("/api/routes/optimize")
+    assert opt2_resp.status_code == 200
+    opt2 = opt2_resp.get_json()["data"]
+    assert opt2["status"] == "no_bins_to_collect"
+    assert opt2["summary"]["assigned_bins"] == 0
+    assert len(fake_supabase.tables["bins"]) == 4

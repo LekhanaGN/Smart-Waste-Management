@@ -24,8 +24,7 @@ class FakeQuery:
         self._table_name = table_name
         self._fail_error = fail_error
         self._filters: list[tuple[str, Any]] = []
-        self._order_col: str | None = None
-        self._order_desc: bool = False
+        self._orders: list[tuple[str, bool]] = []
         self._limit: int | None = None
         self._range: tuple[int, int] | None = None
         self._count: str | None = None
@@ -42,8 +41,7 @@ class FakeQuery:
         return self
 
     def order(self, column: str, desc: bool = False):
-        self._order_col = column
-        self._order_desc = desc
+        self._orders.append((column, desc))
         return self
 
     def limit(self, n: int):
@@ -115,11 +113,12 @@ class FakeQuery:
         filtered = [dict(r) for r in rows if self._matches(r)]
         total_count = len(filtered)
 
-        if self._order_col:
-            filtered.sort(
-                key=lambda r: (r.get(self._order_col) is None, r.get(self._order_col)),
-                reverse=self._order_desc,
-            )
+        if self._orders:
+            for col, is_desc in reversed(self._orders):
+                filtered.sort(
+                    key=lambda r, c=col: (r.get(c) is None, r.get(c)),
+                    reverse=is_desc,
+                )
 
         if self._range is not None:
             start, end = self._range
