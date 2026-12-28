@@ -121,3 +121,29 @@ def test_routes_api_endpoints(client, tmp_path, monkeypatch):
     saved_data = get_after.get_json()["data"]
     assert saved_data["status"] == "available"
     assert saved_data["summary"]["assigned_bins"] == 2
+
+
+def test_solve_remaining_route_from_position_open_path_and_capacity():
+    from backend.optimization.route_optimizer import solve_remaining_route_from_position
+
+    vehicle = {"id": "V1", "vehicle_name": "Truck 1", "capacity_litres": 200.0}
+    # Start right next to B_CLOSE (12.9716, 77.5946)
+    start_pos = (12.9716, 77.5946)
+    remaining = pd.DataFrame([
+        {"id": "B_FAR", "latitude": 12.9850, "longitude": 77.6100, "waste_litres": 70.0, "priority": "WARNING"},
+        {"id": "B_CLOSE", "latitude": 12.9720, "longitude": 77.5950, "waste_litres": 60.0, "priority": "WARNING"},
+        {"id": "B_OVER", "latitude": 12.9722, "longitude": 77.5952, "waste_litres": 100.0, "priority": "NORMAL"},
+    ])
+
+    # Already loaded 60 L -> 140 L remaining capacity (fits B_CLOSE + B_FAR = 130 L, drops B_OVER)
+    res = solve_remaining_route_from_position(
+        vehicle=vehicle,
+        start_position=start_pos,
+        remaining_bins=remaining,
+        already_loaded_litres=60.0,
+    )
+    assert [s["bin_id"] for s in res["stops"]] == ["B_CLOSE", "B_FAR"]
+    assert res["next_stop_bin_id"] == "B_CLOSE"
+    assert [u["bin_id"] for u in res["unassigned_bins"]] == ["B_OVER"]
+    assert res["total_load_litres"] == 190.0
+    assert res["distance_km"] > 0

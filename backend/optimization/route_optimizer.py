@@ -396,6 +396,236 @@ OUTPUT_COLUMNS = [
 ]
 
 
+def solve_remaining_route_from_position(
+    vehicle,
+    start_position,
+    remaining_bins,
+    already_loaded_litres=0.0,
+):
+    """Solve an open-path OR-Tools route for a single vehicle from its current position.
+
+    Uses `start_position` (latitude, longitude) as node 0 and sets return arcs
+    to node 0 to zero cost so the vehicle visits remaining uncollected bins
+    starting from its current location without returning to the depot or start.
+    """
+    vehicle_id = str(vehicle["id"])
+    vehicle_name = str(vehicle.get("vehicle_name") or vehicle_id)
+    vehicle_cap = float(vehicle["capacity_litres"])
+    remaining_cap_litres = max(0.0, vehicle_cap - float(already_loaded_litres or 0.0))
+    remaining_cap_ml = int(math.floor((remaining_cap_litres + 1e-6) * LITRE_TO_ML))
+
+    if isinstance(remaining_bins, pd.DataFrame):
+        df = remaining_bins.copy().reset_index(drop=True)
+    else:
+        df = pd.DataFrame(list(remaining_bins or []))
+
+    if df.empty:
+        return {
+            "vehicle_id": vehicle_id,
+            "vehicle_name": vehicle_name,
+            "start_position": {
+                "latitude": float(start_position[0]),
+                "longitude": float(start_position[1]),
+            },
+            "stops": [],
+            "unassigned_bins": [],
+            "distance_km": 0.0,
+            "remaining_load_litres": 0.0,
+            "total_load_litres": round(float(already_loaded_litres or 0.0), 2),
+            "capacity_litres": round(vehicle_cap, 2),
+            "capacity_utilization_pct": (
+                round((float(already_loaded_litres or 0.0) / vehicle_cap) * 100.0, 2)
+                if vehicle_cap > 0
+                else 0.0
+            ),
+            "next_stop_bin_id": None,
+        }
+
+    # Normalize id column name (accept bin_id or id)
+    if "id" not in df.columns and "bin_id" in df.columns:
+        df["id"] = df["bin_id"]
+
+    # Validate coordinates and compute exact waste volume
+    unassigned_pre = []
+    valid_rows = []
+    for _, row in df.iterrows():
+        lat = row.get("latitude")
+        lon = row.get("longitude")
+        if pd.isna(lat) or pd.isna(lon):
+            unassigned_pre.append({
+                "bin_id": str(row.get("id", "")),
+                "waste_litres": row.get("waste_litres"),
+                "priority": str(row.get("priority", "NORMAL")).upper(),
+                "reason": "missing coordinates",
+            })
+            continue
+        waste_exact = row.get("waste_litres_exact")
+        if waste_exact is None or pd.isna(waste_exact):
+            if row.get("waste_litres") is not None and not pd.isna(row.get("waste_litres")):
+                waste_exact = float(row["waste_litres"])
+            elif row.get("fill_level") is not None and row.get("bin_capacity_litres") is not None:
+                waste_exact = (float(row["fill_level"]) / 100.0) * float(row["bin_capacity_litres"])
+            elif row.get("current_fill") is not None and row.get("capacity_litres") is not None:
+                waste_exact = (float(row["current_fill"]) / 100.0) * float(row["capacity_litres"])
+            else:
+                waste_exact = 0.0
+        waste_exact = max(0.0, float(waste_exact))
+        record = dict(row)
+        record["id"] = str(row["id"])
+        record["latitude"] = float(lat)
+        record["longitude"] = float(lon)
+        record["waste_litres_exact"] = waste_exact
+        record["waste_ml"] = int(math.ceil(waste_exact * LITRE_TO_ML))
+        raw_priority = str(row.get("priority") or "").upper()
+        if raw_priority not in PRIORITY_PENALTIES:
+            fill_val = row.get("fill_level", row.get("current_fill", 0.0))
+            raw_priority = get_fill_priority(float(fill_val) if pd.notna(fill_val) else 0.0)
+        record["priority"] = raw_priority
+        valid_rows.append(record)
+
+    if not valid_rows:
+        return {
+            "vehicle_id": vehicle_id,
+            "vehicle_name": vehicle_name,
+            "start_position": {
+                "latitude": float(start_position[0]),
+                "longitude": float(start_position[1]),
+            },
+            "stops": [],
+            "unassigned_bins": unassigned_pre,
+            "distance_km": 0.0,
+            "remaining_load_litres": 0.0,
+            "total_load_litres": round(float(already_loaded_litres or 0.0), 2),
+            "capacity_litres": round(vehicle_cap, 2),
+            "capacity_utilization_pct": (
+                round((float(already_loaded_litres or 0.0) / vehicle_cap) * 100.0, 2)
+                if vehicle_cap > 0
+                else 0.0
+            ),
+            "next_stop_bin_id": None,
+        }
+
+    start_lat, start_lon = float(start_position[0]), float(start_position[1])
+    locations = [(start_lat, start_lon)] + [(r["latitude"], r["longitude"]) for r in valid_rows]
+    distance_matrix = create_distance_matrix(locations)
+    # Open-path routing: returning from any stop back to node 0 costs 0 so OR-Tools
+    # optimizes the shortest forward path from the vehicle's current position.
+    for row_idx in range(1, len(distance_matrix)):
+        distance_matrix[row_idx][0] = 0
+
+    demands_ml = [0] + [r["waste_ml"] for r in valid_rows]
+    num_locations = len(locations)
+
+    manager = pywrapcp.RoutingIndexManager(num_locations, 1, 0)
+    routing = pywrapcp.RoutingModel(manager)
+
+    def distance_callback(from_index, to_index):
+        return distance_matrix[manager.IndexToNode(from_index)][manager.IndexToNode(to_index)]
+
+    distance_cb_idx = routing.RegisterTransitCallback(distance_callback)
+    routing.SetArcCostEvaluatorOfAllVehicles(distance_cb_idx)
+
+    def demand_callback(from_index):
+        return demands_ml[manager.IndexToNode(from_index)]
+
+    demand_cb_idx = routing.RegisterUnaryTransitCallback(demand_callback)
+    routing.AddDimensionWithVehicleCapacity(
+        demand_cb_idx,
+        0,
+        [remaining_cap_ml],
+        True,
+        "Capacity",
+    )
+
+    for node in range(1, num_locations):
+        penalty = PRIORITY_PENALTIES.get(valid_rows[node - 1]["priority"], PRIORITY_PENALTIES["NORMAL"])
+        routing.AddDisjunction([manager.NodeToIndex(node)], penalty)
+
+    search_params = pywrapcp.DefaultRoutingSearchParameters()
+    search_params.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+    )
+    if len(valid_rows) <= 1:
+        search_params.solution_limit = 1
+    else:
+        search_params.local_search_metaheuristic = (
+            routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+        )
+        search_params.time_limit.seconds = 1
+
+    solution = routing.SolveWithParameters(search_params)
+    if solution is None:
+        raise RuntimeError(f"OR-Tools could not solve remaining route for vehicle '{vehicle_id}'.")
+
+    index = routing.Start(0)
+    ordered_stops = []
+    total_distance_m = 0
+    remaining_load_exact = 0.0
+    assigned_ids = set()
+
+    while not routing.IsEnd(index):
+        prev_index = index
+        index = solution.Value(routing.NextVar(index))
+        prev_node = manager.IndexToNode(prev_index)
+        node = manager.IndexToNode(index)
+        if node == 0:
+            continue
+
+        leg_distance_m = distance_matrix[prev_node][node]
+        total_distance_m += leg_distance_m
+        item = valid_rows[node - 1]
+        waste_exact = float(item["waste_litres_exact"])
+        remaining_load_exact += waste_exact
+        assigned_ids.add(item["id"])
+
+        ordered_stops.append({
+            "bin_id": item["id"],
+            "vehicle_id": vehicle_id,
+            "vehicle_name": vehicle_name,
+            "priority": item["priority"],
+            "fill_level": item.get("fill_level", item.get("current_fill")),
+            "bin_capacity_litres": item.get("bin_capacity_litres", item.get("capacity_litres")),
+            "waste_litres": round(waste_exact, 2),
+            "prediction_status": item.get("prediction_status"),
+            "estimated_hours_to_80": item.get("estimated_hours_to_80"),
+            "latitude": item["latitude"],
+            "longitude": item["longitude"],
+            "distance_from_prev_km": round(leg_distance_m / 1000.0, 3),
+            "cumulative_route_distance_km": round(total_distance_m / 1000.0, 3),
+        })
+
+    unassigned_records = list(unassigned_pre)
+    for item in valid_rows:
+        if item["id"] in assigned_ids:
+            continue
+        unassigned_records.append({
+            "bin_id": item["id"],
+            "waste_litres": round(float(item["waste_litres_exact"]), 2),
+            "priority": item["priority"],
+            "reason": (
+                f"Exceeds remaining vehicle capacity ({remaining_cap_litres:.2f} L available "
+                f"on {vehicle_id})"
+            ),
+        })
+
+    total_load_exact = float(already_loaded_litres or 0.0) + remaining_load_exact
+    util_pct = (total_load_exact / vehicle_cap) * 100.0 if vehicle_cap > 0 else 0.0
+
+    return {
+        "vehicle_id": vehicle_id,
+        "vehicle_name": vehicle_name,
+        "start_position": {"latitude": start_lat, "longitude": start_lon},
+        "stops": ordered_stops,
+        "unassigned_bins": unassigned_records,
+        "distance_km": round(total_distance_m / 1000.0, 2),
+        "remaining_load_litres": round(remaining_load_exact, 2),
+        "total_load_litres": round(total_load_exact, 2),
+        "capacity_litres": round(vehicle_cap, 2),
+        "capacity_utilization_pct": round(util_pct, 2),
+        "next_stop_bin_id": ordered_stops[0]["bin_id"] if ordered_stops else None,
+    }
+
+
 def solve_routes(
     bins,
     vehicles,
@@ -403,6 +633,8 @@ def solve_routes(
     pre_rejected=None,
     save_csv=True,
     output_file=OUTPUT_FILE,
+    vehicle_positions=None,
+    open_route=False,
 ):
     """Solve the capacitated multi-vehicle routing problem and validate results.
 
@@ -533,16 +765,44 @@ def solve_routes(
             lambda c: int(math.floor(c * LITRE_TO_ML))
         )
 
-    # Depot: approximate centroid of selected collection bins
+    # Depot: approximate centroid of selected collection bins (kept for metadata/backward compat)
     depot_lat = float(bins["latitude"].mean())
     depot_lon = float(bins["longitude"].mean())
 
-    locations = [(depot_lat, depot_lon)] + list(
-        zip(bins["latitude"], bins["longitude"])
-    )
-    distance_matrix = create_distance_matrix(locations)
+    num_vehicles = len(vehicles)
 
-    demands_ml = [0] + bins["waste_ml"].tolist()
+    # Support explicit per-vehicle starting coordinates (e.g., tracked current positions
+    # or simulated starting locations). When omitted, fall back to the shared depot centroid.
+    if vehicle_positions:
+        start_locations = []
+        for _, v_row in vehicles.iterrows():
+            vid = str(v_row["id"])
+            pos = vehicle_positions.get(vid)
+            if pos is not None and len(pos) == 2:
+                start_locations.append((float(pos[0]), float(pos[1])))
+            else:
+                start_locations.append((depot_lat, depot_lon))
+        bin_offset = num_vehicles
+        locations = start_locations + list(zip(bins["latitude"], bins["longitude"]))
+        starts = list(range(num_vehicles))
+        ends = list(range(num_vehicles))
+        start_node_set = set(starts)
+    else:
+        bin_offset = 1
+        locations = [(depot_lat, depot_lon)] + list(
+            zip(bins["latitude"], bins["longitude"])
+        )
+        starts = None
+        ends = None
+        start_node_set = {0}
+
+    distance_matrix = create_distance_matrix(locations)
+    if open_route:
+        for row_idx in range(bin_offset, len(distance_matrix)):
+            for start_idx in start_node_set:
+                distance_matrix[row_idx][start_idx] = 0
+
+    demands_ml = [0] * bin_offset + bins["waste_ml"].tolist()
     vehicle_capacities_ml = vehicles["capacity_ml"].tolist()
     max_vehicle_cap_litres = float(vehicles["capacity_litres"].max())
 
@@ -554,9 +814,11 @@ def solve_routes(
     # -------------------------------------
 
     num_locations = len(locations)
-    num_vehicles = len(vehicles)
 
-    manager = pywrapcp.RoutingIndexManager(num_locations, num_vehicles, 0)
+    if starts is not None and ends is not None:
+        manager = pywrapcp.RoutingIndexManager(num_locations, num_vehicles, starts, ends)
+    else:
+        manager = pywrapcp.RoutingIndexManager(num_locations, num_vehicles, 0)
     routing = pywrapcp.RoutingModel(manager)
 
     def distance_callback(from_index, to_index):
@@ -599,7 +861,7 @@ def solve_routes(
         def make_utilization_callback(vehicle_cap_ml):
             def util_callback(from_index):
                 node = manager.IndexToNode(from_index)
-                if node == 0:
+                if node in start_node_set:
                     return 0
                 return int(round(demands_ml[node] * UTILIZATION_SCALE / vehicle_cap_ml))
             return util_callback
@@ -618,8 +880,8 @@ def solve_routes(
     utilization_dimension = routing.GetDimensionOrDie("Utilization")
     utilization_dimension.SetGlobalSpanCostCoefficient(UTILIZATION_BALANCE_WEIGHT)
 
-    for node in range(1, num_locations):
-        priority = bins.iloc[node - 1]["priority"]
+    for node in range(bin_offset, num_locations):
+        priority = bins.iloc[node - bin_offset]["priority"]
         penalty = PRIORITY_PENALTIES.get(priority, PRIORITY_PENALTIES["NORMAL"])
         routing.AddDisjunction([manager.NodeToIndex(node)], penalty)
 
@@ -664,10 +926,10 @@ def solve_routes(
             leg_distance_m = distance_matrix[prev_node][node]
             vehicle_distance_m += leg_distance_m
 
-            if node == 0:
+            if node in start_node_set:
                 continue
 
-            bin_info = bins.iloc[node - 1]
+            bin_info = bins.iloc[node - bin_offset]
             waste_exact = float(bin_info["waste_litres_exact"])
             vehicle_load_exact += waste_exact
 

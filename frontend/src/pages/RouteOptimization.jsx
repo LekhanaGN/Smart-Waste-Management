@@ -15,6 +15,7 @@ import StatusBadge from '../components/StatusBadge'
 import LoadingState from '../components/LoadingState'
 import ErrorState from '../components/ErrorState'
 import GISMap from '../components/GISMap'
+import { formatVehiclePositionLabel, resolveVehiclePosition } from '../utils/simulatedLocations'
 
 export default function RouteOptimization() {
   const [loading, setLoading] = useState(true)
@@ -89,9 +90,11 @@ export default function RouteOptimization() {
       window.dispatchEvent(new CustomEvent('collection-status-updated'))
 
       setNotice(
-        optData?.status === 'completed'
-          ? `Routes optimized and persisted (${optData.route_key || 'saved'}).`
-          : `Optimization returned: ${optData?.status || 'updated'}`,
+        optData?.reoptimized
+          ? `Active route re-optimized from current vehicle positions (${optData.route_key || 'saved'}).`
+          : optData?.status === 'completed'
+            ? `Routes optimized and persisted (${optData.route_key || 'saved'}).`
+            : `Optimization returned: ${optData?.status || 'updated'}`,
       )
     } catch (err) {
       setError(extractApiError(err))
@@ -152,10 +155,13 @@ export default function RouteOptimization() {
       window.dispatchEvent(new CustomEvent('collection-status-updated'))
 
       const vehicleCompleted = payload.data?.vehicle_status === 'COLLECTED'
+      const nextStop = payload.data?.next_stop_bin_id
       setNotice(
         vehicleCompleted
           ? `${binId} marked collected (fill reset to 0%). Route completed for ${vehicleId}!`
-          : `${binId} marked collected (fill reset to 0%).`,
+          : nextStop
+            ? `${binId} marked collected (fill reset to 0%). Vehicle moved to ${binId}; next stop: ${nextStop}.`
+            : `${binId} marked collected (fill reset to 0%).`,
       )
     } catch (err) {
       setError(extractApiError(err))
@@ -272,7 +278,7 @@ export default function RouteOptimization() {
         </article>
       )}
 
-      <GISMap bins={bins} routes={vehicles} />
+      <GISMap bins={bins} routes={vehicles} routeKey={result?.route_key} />
 
       {unassignedBins.length > 0 && (
         <article className="chart-card">
@@ -303,6 +309,27 @@ export default function RouteOptimization() {
             const load = v.total_load_litres
             const vehicleStatus = String(v.vehicle_status || 'PENDING').toUpperCase()
             const isStarting = workflowBusy === v.vehicle_id
+            const currentPos = resolveVehiclePosition(v)
+            const posLabel = formatVehiclePositionLabel(currentPos)
+            const orderedStops = (v.stops || v.assigned_bins || []).slice().sort((a, b) => {
+              const na = typeof a === 'object' && a !== null ? Number(a.stop_number || 0) : 0
+              const nb = typeof b === 'object' && b !== null ? Number(b.stop_number || 0) : 0
+              return na - nb
+            })
+            const remainingCount =
+              v.remaining_stop_count ??
+              orderedStops.filter(
+                (s) => typeof s !== 'object' || String(s?.collection_status || 'PENDING').toUpperCase() !== 'COLLECTED',
+              ).length
+            const nextStopId =
+              v.next_stop_bin_id ??
+              (() => {
+                const rem = orderedStops.filter(
+                  (s) => typeof s === 'object' && s !== null && String(s.collection_status || 'PENDING').toUpperCase() !== 'COLLECTED',
+                )
+                const active = rem.find((s) => String(s.collection_status || '').toUpperCase() === 'IN_PROGRESS')
+                return (active || rem[0])?.bin_id || null
+              })()
 
             return (
               <article className="route-card" key={v.vehicle_id}>
@@ -318,6 +345,11 @@ export default function RouteOptimization() {
                     status={vehicleStatus}
                     label={vehicleStatus === 'COLLECTED' ? 'COMPLETED' : undefined}
                   />
+                </div>
+
+                <div className="position-chip" title="Simulated position tracking based on completed stops (not real GPS)">
+                  <MapPin size={12} />
+                  <span>{posLabel}</span>
                 </div>
 
                 {vehicleStatus !== 'COLLECTED' && vehicleStatus !== 'UNUSED' && (
@@ -345,12 +377,12 @@ export default function RouteOptimization() {
                     <dd>{capacity ?? '--'} L</dd>
                   </div>
                   <div>
-                    <dt>Utilization</dt>
-                    <dd>{util == null ? '--' : `${util}%`}</dd>
+                    <dt>Remaining stops</dt>
+                    <dd>{remainingCount}{nextStopId ? ` · Next ${nextStopId}` : ''}</dd>
                   </div>
                   <div>
-                    <dt>Distance</dt>
-                    <dd>{v.distance_km ?? v.distance_to_last_stop_km ?? '--'} km</dd>
+                    <dt>Remaining distance</dt>
+                    <dd>{v.remaining_distance_km ?? v.distance_km ?? v.distance_to_last_stop_km ?? '--'} km</dd>
                   </div>
                 </dl>
 
@@ -360,7 +392,7 @@ export default function RouteOptimization() {
 
                 <h3>Stop sequence</h3>
                 <ol className="stop-list">
-                  {(v.stops || v.assigned_bins || []).map((s, index) => {
+                  {orderedStops.map((s, index) => {
                     const isObj = typeof s === 'object' && s !== null
                     const binId = isObj ? s.bin_id : s
                     const stopNum = isObj ? (s.stop_number ?? index + 1) : index + 1
@@ -368,13 +400,19 @@ export default function RouteOptimization() {
                     const collectionStatus = isObj
                       ? String(s.collection_status || 'PENDING').toUpperCase()
                       : 'PENDING'
+                    const isNextStop =
+                      collectionStatus !== 'COLLECTED' &&
+                      (Boolean(isObj && s.is_next_stop) || binId === nextStopId)
                     const isCollecting = workflowBusy === `${v.vehicle_id}-${binId}`
 
                     return (
-                      <li key={`${binId}-${index}`}>
+                      <li key={`${binId}-${index}`} className={collectionStatus === 'COLLECTED' ? 'stop-collected' : isNextStop ? 'stop-next' : undefined}>
                         <span>{stopNum}</span>
                         <div className="stop-info">
-                          <strong>{binId}</strong>
+                          <strong>
+                            {binId}
+                            {isNextStop && <em className="next-stop-tag">NEXT</em>}
+                          </strong>
                           {waste != null && <small className="stop-meta">{waste} L</small>}
                         </div>
                         <div className="stop-badges">

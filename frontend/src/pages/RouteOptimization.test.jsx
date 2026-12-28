@@ -108,6 +108,14 @@ beforeEach(() => {
     data: {
       collection_status: 'COLLECTED',
       vehicle_status: 'IN_PROGRESS',
+      next_stop_bin_id: 'BIN_02',
+      current_position: {
+        latitude: 12.9716,
+        longitude: 77.5946,
+        source: 'simulated_stop_tracking',
+        is_simulated: true,
+        last_collected_bin_id: 'BIN_01',
+      },
       route: {
         ...routeFixture,
         vehicles: routeFixture.vehicles.map((item, index) =>
@@ -115,9 +123,20 @@ beforeEach(() => {
             ? {
                 ...item,
                 vehicle_status: 'IN_PROGRESS',
+                next_stop_bin_id: 'BIN_02',
+                remaining_stop_count: 1,
+                remaining_distance_km: 0.7,
+                current_position: {
+                  latitude: 12.9716,
+                  longitude: 77.5946,
+                  source: 'simulated_stop_tracking',
+                  is_simulated: true,
+                  last_collected_bin_id: 'BIN_01',
+                },
                 stops: item.stops.map((stop, stopIndex) => ({
                   ...stop,
                   collection_status: stopIndex === 0 ? 'COLLECTED' : 'IN_PROGRESS',
+                  is_next_stop: stopIndex === 1,
                 })),
               }
             : item,
@@ -161,7 +180,10 @@ test('starts VEH_01 and marks the first bin collected', async () => {
   fireEvent.click(markButtons[0])
 
   await waitFor(() => expect(api.collectBin).toHaveBeenCalledWith('route-test', 'VEH_01', 'BIN_01'))
-  expect(await screen.findByText('BIN_01 marked collected (fill reset to 0%).')).toBeTruthy()
+  expect(
+    await screen.findByText('BIN_01 marked collected (fill reset to 0%). Vehicle moved to BIN_01; next stop: BIN_02.'),
+  ).toBeTruthy()
+  expect(screen.getByText('Simulated tracking · at BIN_01')).toBeTruthy()
   expect(api.getBins).toHaveBeenCalledTimes(2)
   expect(api.getCollectionHistory).toHaveBeenCalledTimes(2)
 })

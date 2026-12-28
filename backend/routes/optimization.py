@@ -2,7 +2,7 @@
 
 import logging
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 
 from backend.services.optimization_service import (
     get_latest_routes,
@@ -37,9 +37,12 @@ def get_routes():
 
 @optimization_bp.post("/api/routes/optimize")
 def optimize_routes_endpoint():
-    """Run OR-Tools multi-vehicle route optimization and return validated results."""
+    """Run OR-Tools multi-vehicle route optimization (or re-optimize active route in place)."""
+    payload = request.get_json(silent=True) or {}
+    raw_force = payload.get("force_new", request.args.get("force_new", False))
+    force_new = str(raw_force).lower() in ("1", "true", "yes") if isinstance(raw_force, str) else bool(raw_force)
     try:
-        result = run_route_optimization(save_csv=True)
+        result = run_route_optimization(save_csv=True, force_new=force_new)
         if result.get("status") == "validation_failed":
             return jsonify({
                 "success": False,

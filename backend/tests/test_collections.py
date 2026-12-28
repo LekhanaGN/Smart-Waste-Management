@@ -709,3 +709,192 @@ def test_reoptimize_after_collection_excludes_emptied_bins(client, fake_supabase
     assert opt2["status"] == "no_bins_to_collect"
     assert opt2["summary"]["assigned_bins"] == 0
     assert len(fake_supabase.tables["bins"]) == 4
+
+
+def test_dynamic_vehicle_tracking_and_reoptimization_from_collected_bin(client, fake_supabase):
+    """Tests 1–6: Vehicle moves to each collected bin, re-optimizes remaining stops
+    using open-path OR-Tools from current position, excludes collected bins,
+    and persists state across GET /api/routes & GET /api/collections refreshes."""
+    from backend.config import get_simulated_vehicle_start
+
+    # Add BIN_05 very close to BIN_01 (12.9718, 77.5948) and keep BIN_02 farther north (12.9750, 77.6000)
+    fake_supabase.tables["bins"].append({
+        "id": "BIN_05",
+        "latitude": 12.9718,
+        "longitude": 77.5948,
+        "capacity_litres": 100,
+        "location_name": "Zone 1 East",
+        "is_active": True,
+        "created_at": "2026-12-01T00:00:00+00:00",
+    })
+    start_pos = get_simulated_vehicle_start("VEH_01")
+
+    opt_result = {
+        "status": "completed",
+        "depot": {"latitude": 12.9716, "longitude": 77.5946},
+        "summary": {
+            "vehicles_used": 1,
+            "assigned_bins": 3,
+            "total_collected_litres": 270.0,
+            "total_distance_km": 3.5,
+        },
+        "route_records": [
+            {"vehicle_id": "VEH_01", "vehicle_name": "Collection Vehicle 1", "stop_number": 1, "bin_id": "BIN_01", "fill_level": 85.0, "waste_litres": 85.0, "priority": "CRITICAL", "latitude": 12.9716, "longitude": 77.5946},
+            # Intentionally place farther BIN_02 before closer BIN_05 in the initial plan
+            {"vehicle_id": "VEH_01", "vehicle_name": "Collection Vehicle 1", "stop_number": 2, "bin_id": "BIN_02", "fill_level": 70.0, "waste_litres": 105.0, "priority": "WARNING", "latitude": 12.9750, "longitude": 77.6000},
+            {"vehicle_id": "VEH_01", "vehicle_name": "Collection Vehicle 1", "stop_number": 3, "bin_id": "BIN_05", "fill_level": 80.0, "waste_litres": 80.0, "priority": "CRITICAL", "latitude": 12.9718, "longitude": 77.5948},
+        ],
+        "vehicles": [
+            {
+                "vehicle_id": "VEH_01",
+                "vehicle_name": "Collection Vehicle 1",
+                "total_load_litres": 270.0,
+                "capacity_litres": 500.0,
+                "capacity_utilization_pct": 54.0,
+                "distance_km": 3.5,
+                "starting_position": start_pos,
+                "current_position": dict(start_pos),
+                "stops": [
+                    {"bin_id": "BIN_01", "stop_number": 1, "priority": "CRITICAL", "waste_litres": 85.0, "fill_level": 85.0, "latitude": 12.9716, "longitude": 77.5946},
+                    {"bin_id": "BIN_02", "stop_number": 2, "priority": "WARNING", "waste_litres": 105.0, "fill_level": 70.0, "latitude": 12.9750, "longitude": 77.6000},
+                    {"bin_id": "BIN_05", "stop_number": 3, "priority": "CRITICAL", "waste_litres": 80.0, "fill_level": 80.0, "latitude": 12.9718, "longitude": 77.5948},
+                ],
+            },
+        ],
+    }
+    persist_optimized_routes(opt_result, route_key="route-dyn-track", client=fake_supabase)
+
+    # Test 1: Initial route starts at simulated starting location
+    initial = client.get("/api/routes").get_json()["data"]
+    veh_init = initial["vehicles"][0]
+    assert veh_init["current_position"]["latitude"] == start_pos["latitude"]
+    assert veh_init["current_position"]["longitude"] == start_pos["longitude"]
+    assert veh_init["current_position"]["source"] == "simulated_start"
+    assert veh_init["current_position"]["is_simulated"] is True
+    assert veh_init["next_stop_bin_id"] == "BIN_01"
+
+    # Start VEH_01 and collect BIN_01
+    assert client.post(
+        "/api/collections/start",
+        json={"route_key": "route-dyn-track", "vehicle_id": "VEH_01"},
+    ).status_code == 200
+
+    c1 = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-dyn-track", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
+    )
+    assert c1.status_code == 200
+    d1 = c1.get_json()["data"]
+
+    # Test 2: Vehicle moved to BIN_01's coordinates (not original simulated start)
+    assert d1["current_position"]["latitude"] == 12.9716
+    assert d1["current_position"]["longitude"] == 77.5946
+    assert d1["current_position"]["source"] == "simulated_stop_tracking"
+    assert d1["current_position"]["is_simulated"] is True
+    assert d1["current_position"]["last_collected_bin_id"] == "BIN_01"
+    assert len(d1["position_history"]) == 1
+
+    # Test 3 & 4: Re-optimized from BIN_01 picks closer BIN_05 BEFORE farther BIN_02, excludes BIN_01
+    assert d1["reoptimized"] is True
+    assert d1["next_stop_bin_id"] == "BIN_05"
+    veh_after_1 = d1["route"]["vehicles"][0]
+    remaining_ids = [s["bin_id"] for s in veh_after_1["remaining_stops"]]
+    assert "BIN_01" not in remaining_ids
+    assert remaining_ids == ["BIN_05", "BIN_02"]
+    assert veh_after_1["remaining_stop_count"] == 2
+    assert veh_after_1["remaining_distance_km"] > 0
+
+    # Test 5: Simulate page refresh -> GET /api/routes and GET /api/collections preserve position & order
+    refreshed = client.get("/api/routes").get_json()["data"]["vehicles"][0]
+    assert refreshed["current_position"]["latitude"] == 12.9716
+    assert refreshed["current_position"]["longitude"] == 77.5946
+    assert refreshed["current_position"]["last_collected_bin_id"] == "BIN_01"
+    assert [s["bin_id"] for s in refreshed["remaining_stops"]] == ["BIN_05", "BIN_02"]
+    assert refreshed["next_stop_bin_id"] == "BIN_05"
+    assert len(refreshed["position_history"]) == 1
+
+    # Test 6: Collect BIN_05 -> vehicle moves to BIN_05, remaining is [BIN_02]
+    d2 = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-dyn-track", "vehicle_id": "VEH_01", "bin_id": "BIN_05"},
+    ).get_json()["data"]
+    assert d2["current_position"]["latitude"] == 12.9718
+    assert d2["current_position"]["longitude"] == 77.5948
+    assert d2["current_position"]["last_collected_bin_id"] == "BIN_05"
+    assert [s["bin_id"] for s in d2["route"]["vehicles"][0]["remaining_stops"]] == ["BIN_02"]
+    assert len(d2["position_history"]) == 2
+
+    # Collect final bin BIN_02 -> vehicle completes at BIN_02 with 0 remaining distance
+    d3 = client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-dyn-track", "vehicle_id": "VEH_01", "bin_id": "BIN_02"},
+    ).get_json()["data"]
+    assert d3["vehicle_status"] == "COLLECTED"
+    assert d3["route_status"] == "completed"
+    assert d3["current_position"]["latitude"] == 12.9750
+    assert d3["current_position"]["longitude"] == 77.6000
+    assert d3["remaining_stop_count"] == 0
+    assert d3["remaining_distance_km"] == 0.0
+    assert d3["next_stop_bin_id"] is None
+    assert len(d3["position_history"]) == 3
+
+
+def test_active_route_reoptimization_handles_unavailable_vehicle_and_preserves_history(client, fake_supabase):
+    """Test 7: Calling POST /api/routes/optimize on an active route preserves collected
+    history and reassigns remaining bins from a vehicle that became unavailable."""
+    _seed_workflow(fake_supabase, route_key="route-unavail-test")
+    # Start both vehicles and collect BIN_01 on VEH_01
+    assert client.post("/api/collections/start", json={"route_key": "route-unavail-test", "vehicle_id": "VEH_01"}).status_code == 200
+    assert client.post("/api/collections/start", json={"route_key": "route-unavail-test", "vehicle_id": "VEH_02"}).status_code == 200
+    assert client.post(
+        "/api/collections/collect",
+        json={"route_key": "route-unavail-test", "vehicle_id": "VEH_01", "bin_id": "BIN_01"},
+    ).status_code == 200
+
+    # Mark VEH_02 unavailable before re-optimization
+    for v in fake_supabase.tables["vehicles"]:
+        if v["id"] == "VEH_02":
+            v["is_available"] = False
+
+    reopt_resp = client.post("/api/routes/optimize")
+    assert reopt_resp.status_code == 200
+    reopt = reopt_resp.get_json()["data"]
+    assert reopt["reoptimized"] is True
+    assert reopt["route_key"] == "route-unavail-test"
+
+    # Collected history for BIN_01 must remain intact
+    hist = client.get("/api/collections/history?route_key=route-unavail-test").get_json()["data"]
+    assert hist["count"] == 1
+    assert hist["records"][0]["bin_id"] == "BIN_01"
+
+    # BIN_03 (formerly on unavailable VEH_02) must be reassigned to an available vehicle
+    assigned_map = {
+        s["bin_id"]: v["vehicle_id"]
+        for v in reopt["vehicles"]
+        for s in v["stops"]
+    }
+    assert assigned_map["BIN_01"] == "VEH_01"
+    assert assigned_map["BIN_03"] in ("VEH_01", "VEH_03")
+    assert assigned_map["BIN_03"] != "VEH_02"
+
+
+def test_legacy_route_without_persisted_position_recovers_from_collected_stop(client, fake_supabase):
+    """Legacy rows lacking route_data.current_position resolve position from latest collected bin."""
+    _seed_workflow(fake_supabase, route_key="route-legacy-pos")
+    client.post("/api/collections/start", json={"route_key": "route-legacy-pos", "vehicle_id": "VEH_01"})
+    client.post("/api/collections/collect", json={"route_key": "route-legacy-pos", "vehicle_id": "VEH_01", "bin_id": "BIN_01"})
+
+    # Simulate legacy row by removing current_position & position_history from route_data
+    for cr in fake_supabase.tables["collection_routes"]:
+        if cr["vehicle_id"] == "VEH_01":
+            cr["route_data"].pop("current_position", None)
+            cr["route_data"].pop("position_history", None)
+
+    veh1 = next(
+        v for v in client.get("/api/routes").get_json()["data"]["vehicles"]
+        if v["vehicle_id"] == "VEH_01"
+    )
+    assert veh1["current_position"]["latitude"] == 12.9716
+    assert veh1["current_position"]["longitude"] == 77.5946
+    assert veh1["current_position"]["source"] == "simulated_stop_tracking"
+    assert veh1["current_position"]["last_collected_bin_id"] == "BIN_01"

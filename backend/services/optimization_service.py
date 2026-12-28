@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from backend.config import OPTIMIZED_ROUTES_CSV_PATH
+from backend.config import OPTIMIZED_ROUTES_CSV_PATH, get_simulated_vehicle_start
 from backend.optimization.route_optimizer import (
     prepare_bins,
     prepare_vehicles,
@@ -18,6 +18,7 @@ from backend.services.bin_service import fetch_all_readings_df
 from backend.services.collection_service import (
     get_latest_persisted_route_snapshot,
     persist_optimized_routes,
+    reoptimize_active_routes,
 )
 from backend.supabase_client import WorkflowPersistenceError, get_supabase_client
 
@@ -174,10 +175,35 @@ def run_route_optimization(
     client: Any | None = None,
     save_csv: bool = True,
     csv_path: Path | None = None,
+    force_new: bool = False,
 ) -> dict[str, Any]:
-    """Run OR-Tools optimization using live Supabase fill levels and capacities."""
+    """Run OR-Tools optimization using live Supabase fill levels and capacities.
+
+    If an active route (IN_PROGRESS or partially collected) already exists and
+    `force_new` is False, preserves collected stops/history and re-optimizes each
+    available vehicle's remaining uncollected stops from its current tracked position.
+    """
     sb = client if client is not None else get_supabase_client()
     target_csv = Path(csv_path or OPTIMIZED_ROUTES_CSV_PATH)
+
+    if not force_new:
+        try:
+            reoptimized = reoptimize_active_routes(client=sb)
+            if reoptimized is not None:
+                logger.info(
+                    "Active route re-optimized in place: route_key=%s remaining=%s",
+                    reoptimized.get("route_key"),
+                    reoptimized.get("progress", {}).get("total_bins", 0)
+                    - reoptimized.get("progress", {}).get("collected_bins", 0),
+                )
+                return reoptimized
+        except WorkflowPersistenceError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Could not check active route for re-optimization (%s); proceeding with fresh solve.",
+                type(exc).__name__,
+            )
 
     # Compute fresh time-to-collection predictions from live sensor readings
     readings_df = fetch_all_readings_df(client=sb)
@@ -230,6 +256,15 @@ def run_route_optimization(
     )
     vehicles_df = prepare_vehicles(sb)
 
+    start_positions_map = {
+        str(vid): get_simulated_vehicle_start(str(vid))
+        for vid in vehicles_df["id"].tolist()
+    } if not vehicles_df.empty else {}
+    vehicle_coords = {
+        vid: (pos["latitude"], pos["longitude"])
+        for vid, pos in start_positions_map.items()
+    }
+
     result = solve_routes(
         bins=bins_df,
         vehicles=vehicles_df,
@@ -237,8 +272,22 @@ def run_route_optimization(
         pre_rejected=pre_rejected,
         save_csv=save_csv,
         output_file=target_csv,
+        vehicle_positions=vehicle_coords or None,
+        open_route=bool(vehicle_coords),
     )
     result["optimized_at"] = datetime.now(timezone.utc).isoformat()
+
+    for vehicle in result.get("vehicles", []):
+        vid = str(vehicle["vehicle_id"])
+        start_pos = start_positions_map.get(vid) or get_simulated_vehicle_start(vid)
+        vehicle["starting_position"] = start_pos
+        vehicle["current_position"] = dict(start_pos)
+        vehicle["position_history"] = []
+        vehicle["next_stop_bin_id"] = (
+            vehicle["stops"][0]["bin_id"] if vehicle.get("stops") else None
+        )
+        vehicle["remaining_stop_count"] = len(vehicle.get("stops") or [])
+        vehicle["remaining_distance_km"] = vehicle.get("distance_km", 0.0)
 
     if result.get("status") == "completed" and result.get("validation", {}).get("is_valid"):
         persistence = persist_optimized_routes(result, client=sb)

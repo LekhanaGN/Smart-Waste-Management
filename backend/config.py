@@ -30,6 +30,38 @@ MIN_HISTORY_POINTS = 5
 DEFAULT_READINGS_LIMIT = 100
 MAX_READINGS_LIMIT = 1000
 
+# Clearly labeled SIMULATED depot and vehicle starting coordinates (not real GPS).
+# Used only before a vehicle collects its first stop; after each collection,
+# the vehicle's tracked position updates to the collected bin's coordinates.
+SIMULATED_DEPOT = {
+    "id": "DEPOT_BLR_01",
+    "name": "Simulated Bengaluru Depot",
+    "latitude": 12.9716,
+    "longitude": 77.5946,
+    "source": "simulated_depot",
+}
+
+SIMULATED_VEHICLE_START_LOCATIONS = {
+    "VEH_01": {"latitude": 12.9688, "longitude": 77.5912},
+    "VEH_02": {"latitude": 12.9744, "longitude": 77.5978},
+    "VEH_03": {"latitude": 12.9751, "longitude": 77.5917},
+}
+
+
+def get_simulated_vehicle_start(vehicle_id: str) -> dict:
+    """Return the clearly labeled simulated starting position for a vehicle."""
+    coords = SIMULATED_VEHICLE_START_LOCATIONS.get(vehicle_id) or {
+        "latitude": SIMULATED_DEPOT["latitude"],
+        "longitude": SIMULATED_DEPOT["longitude"],
+    }
+    return {
+        "latitude": float(coords["latitude"]),
+        "longitude": float(coords["longitude"]),
+        "source": "simulated_start",
+        "is_simulated": True,
+        "last_collected_bin_id": None,
+    }
+
 
 class Config:
     """Flask application configuration loaded from environment variables."""
